@@ -3,9 +3,11 @@
 A hypothesis moves proposed -> registered -> tested, or is withdrawn before
 it is tested.  Registering freezes the specification (its sha256 is stored)
 and assigns the next LORD++ significance level; recording the result spends
-that level.  Every test therefore counts against one multiple-testing budget,
-whether the idea came from the model, a human or a deterministic baseline
-grid, and the origins can later be compared at equal budget.
+that level, and so does withdrawing after registration (the level was handed
+out, so the attempt counts as a test that found nothing).  Every test
+therefore counts against one multiple-testing budget, whether the idea came
+from the model, a human or a deterministic baseline grid, and the origins can
+later be compared at equal budget.
 
 The registry is an append-only, hash-chained event table; the current state is
 a replay of its events.  Nothing here runs a test: a human does that and
@@ -22,13 +24,15 @@ from pathlib import Path
 from typing import Any, Callable, Mapping
 
 from ..stats import LordPlusPlus
-from .audit import ChainedTable, canonical_json, utc_iso
+from .audit import ZERO_HASH, ChainedTable, HeadMoved, canonical_json, utc_iso
 from .gateway import LLMGateway, require_choice, require_int, require_object, require_text
 from .prompts import HYPOTHESES
 
 ALPHA = 0.05
 MAX_PROPOSALS = 5
-ORIGINS = ("llm", "human", "baseline_grid")
+# The state a hypothesis must be in for each event to follow (None: not yet known).
+_FOLLOWS = {"proposed": (None,), "registered": ("proposed",), "tested": ("registered",),
+            "withdrawn": ("proposed", "registered")}
 _TEXT_LIMITS = {"family": 80, "title": 200, "mechanism": 1500, "universe": 500,
                 "signal_definition": 1500, "data_required": 800, "test_design": 1500,
                 "primary_metric": 200}
@@ -85,45 +89,59 @@ class HypothesisRegistry:
     def head(self) -> tuple[int, str]:
         return self._table.head()
 
-    def _append(self, hypothesis_id: str, event: str, payload: Mapping[str, Any]) -> None:
-        self._table.append({"ts": utc_iso(self._clock()), "hypothesis_id": hypothesis_id,
-                            "event": event, "payload_json": canonical_json(dict(payload))})
+    def _append(self, hypothesis_id: str, event: str, payload: Mapping[str, Any],
+                head: tuple[int, str]) -> None:
+        """Add an event, provided the registry still ends at ``head``, the
+        point up to which the caller checked that the step is allowed."""
+        try:
+            self._table.append({"ts": utc_iso(self._clock()), "hypothesis_id": hypothesis_id,
+                                "event": event, "payload_json": canonical_json(dict(payload))}, head)
+        except HeadMoved as exc:
+            raise HypothesisError("the registry changed while this command ran; run it again") from exc
 
-    def _replay(self) -> tuple[dict[str, dict[str, Any]], LordPlusPlus]:
-        """Current state of every hypothesis and the LORD++ sequence so far."""
+    def _replay(self) -> tuple[dict[str, dict[str, Any]], LordPlusPlus, tuple[int, str]]:
+        """Current state of every hypothesis, the LORD++ sequence so far and
+        the head of the event table that state was read from."""
         ok, bad = self._table.verify_chain()
         if not ok:
             raise HypothesisError(f"the registry's hash chain is broken at row {bad}")
         items: dict[str, dict[str, Any]] = {}
         lord = LordPlusPlus(ALPHA)
+        head = (0, ZERO_HASH)
         for row in self._table.rows():
+            head = (row["seq"], row["row_hash"])
             payload = json.loads(row["payload_json"])
-            if row["event"] == "proposed":
+            item = items.get(row["hypothesis_id"])
+            state = item["state"] if item else None
+            if state not in _FOLLOWS.get(row["event"], ()):
+                raise HypothesisError(f"the registry is corrupt: row {row['seq']} records "
+                                      f"{row['event']!r} for a hypothesis that is {state}")
+            if item is None:
                 items[row["hypothesis_id"]] = {"id": row["hypothesis_id"], "state": "proposed",
                                                "proposed_at": row["ts"], **payload}
                 continue
-            item = items[row["hypothesis_id"]]
             if row["event"] == "withdrawn":
-                payload = {"withdrawn_from": item["state"], "withdrawal_note": payload["note"]}
+                if state == "registered":
+                    lord.record(1.0)        # the level was handed out: the test is spent
+                payload = {"withdrawn_from": state, "withdrawal_note": payload["note"]}
             elif row["event"] == "tested":
                 lord.record(payload["p_value"])
                 payload = {"result": payload}
             item.update(payload, state=row["event"])
-        return items, lord
+        return items, lord, head
 
-    def _add(self, number: int, spec: Mapping[str, Any], origin: str,
-             audit_seq: int | None) -> str:
-        hypothesis_id = f"H{number:04d}"
+    def _add(self, spec: Mapping[str, Any], origin: str, audit_seq: int | None) -> str:
+        items, _, head = self._replay()
+        hypothesis_id = f"H{len(items) + 1:04d}"
         self._append(hypothesis_id, "proposed", {"origin": origin, "spec": dict(spec),
-                                                 "audit_seq": audit_seq})
+                                                 "audit_seq": audit_seq}, head)
         return hypothesis_id
 
     def propose(self, gateway: LLMGateway, context: Mapping[str, Any]) -> list[str]:
         """Ask the model for up to five hypotheses and store the valid reply
         as proposals with origin "llm".  Raises when the call or its
         validation fails; the attempt is in the audit log either way."""
-        items, _ = self._replay()
-        known = [item["spec"]["title"] for item in items.values()]
+        known = [item["spec"]["title"] for item in self._replay()[0].values()]
         outcome = gateway.call(
             job="hypotheses", template=HYPOTHESES, links={"registry": str(self._table.path.name)},
             payload={"context": {**context, "already_proposed": known},
@@ -132,8 +150,7 @@ class HypothesisRegistry:
         if not outcome.ok:
             raise HypothesisError(f"the proposal call ended as {outcome.status} "
                                   f"(audit row {outcome.seq})")
-        return [self._add(len(items) + number, spec, "llm", outcome.seq)
-                for number, spec in enumerate(outcome.data, start=1)]
+        return [self._add(spec, "llm", outcome.seq) for spec in outcome.data]
 
     def add_manual(self, spec: Mapping[str, Any], origin: str) -> str:
         """Add a proposal from a human or from the deterministic baseline grid."""
@@ -143,7 +160,7 @@ class HypothesisRegistry:
             clean = validate_spec(dict(spec))
         except ValueError as exc:
             raise HypothesisError(f"invalid specification: {exc}") from exc
-        return self._add(len(self._replay()[0]) + 1, clean, origin, None)
+        return self._add(clean, origin, None)
 
     def _item(self, items: Mapping[str, dict[str, Any]], hypothesis_id: str) -> dict[str, Any]:
         if hypothesis_id not in items:
@@ -154,7 +171,7 @@ class HypothesisRegistry:
         """Freeze the specification and assign the next LORD++ level, which is
         returned.  Only one hypothesis may await its result at a time, because
         the level after it depends on whether it is a discovery."""
-        items, lord = self._replay()
+        items, lord, head = self._replay()
         item = self._item(items, hypothesis_id)
         if item["state"] != "proposed":
             raise HypothesisError(f"{hypothesis_id} is {item['state']}, not proposed")
@@ -164,9 +181,8 @@ class HypothesisRegistry:
                                   "withdraw it first")
         level = lord.next_level()
         digest = hashlib.sha256(canonical_json(item["spec"]).encode("utf-8")).hexdigest()
-        tested = sum(other["state"] == "tested" for other in items.values())
         self._append(hypothesis_id, "registered", {
-            "spec_sha256": digest, "level": level, "test_index": tested + 1})
+            "spec_sha256": digest, "level": level, "test_index": len(lord.p_values) + 1}, head)
         return level
 
     def record_result(self, hypothesis_id: str, p_value: float, effect: float, n: int,
@@ -174,7 +190,7 @@ class HypothesisRegistry:
         """Record the one result of a registered hypothesis and spend its
         level.  Returns True for a discovery (``p_value`` at or below the
         level).  Refused for an unregistered id and for a second result."""
-        items, lord = self._replay()
+        items, lord, head = self._replay()
         item = self._item(items, hypothesis_id)
         if item["state"] == "tested":
             raise HypothesisError(f"{hypothesis_id} already has a result; results are final")
@@ -194,17 +210,18 @@ class HypothesisRegistry:
         reject = lord.record(float(p_value))
         self._append(hypothesis_id, "tested", {"p_value": float(p_value), "effect": float(effect),
                                                "n": n, "note": str(note), "level": level,
-                                               "reject": reject})
+                                               "reject": reject}, head)
         return reject
 
     def withdraw(self, hypothesis_id: str, note: str = "") -> None:
-        """Withdraw a hypothesis that has no result yet.  Withdrawals after
-        registration are counted in the summary so they cannot hide tests."""
-        items, _ = self._replay()
+        """Withdraw a hypothesis that has no result yet.  Withdrawing after
+        registration spends the assigned level like a test that found nothing,
+        so looking at the data and backing out cannot win the level back."""
+        items, _, head = self._replay()
         item = self._item(items, hypothesis_id)
         if item["state"] not in ("proposed", "registered"):
             raise HypothesisError(f"{hypothesis_id} is {item['state']} and cannot be withdrawn")
-        self._append(hypothesis_id, "withdrawn", {"note": str(note)})
+        self._append(hypothesis_id, "withdrawn", {"note": str(note)}, head)
 
     def get(self, hypothesis_id: str) -> dict[str, Any]:
         return self._item(self._replay()[0], hypothesis_id)
@@ -214,8 +231,9 @@ class HypothesisRegistry:
         return list(self._replay()[0].values())
 
     def summary(self) -> dict[str, Any]:
-        """Tests used, discoveries and discovery rate overall and per origin."""
-        items, lord = self._replay()
+        """Tests used (results recorded, and levels spent by a withdrawal after
+        registration), discoveries and discovery rate overall and per origin."""
+        items, lord, _ = self._replay()
         by_origin: dict[str, dict[str, Any]] = {}
         for item in items.values():
             row = by_origin.setdefault(item["origin"], {
@@ -223,10 +241,11 @@ class HypothesisRegistry:
                 "withdrawn": 0, "withdrawn_after_registration": 0})
             row["proposed"] += 1
             row["awaiting_result"] += item["state"] == "registered"
-            row["tests_used"] += item["state"] == "tested"
+            spent = item.get("withdrawn_from") == "registered"
+            row["tests_used"] += item["state"] == "tested" or spent
             row["discoveries"] += item["state"] == "tested" and item["result"]["reject"]
             row["withdrawn"] += item["state"] == "withdrawn"
-            row["withdrawn_after_registration"] += item.get("withdrawn_from") == "registered"
+            row["withdrawn_after_registration"] += spent
         for row in by_origin.values():
             row["discovery_rate"] = row["discoveries"] / row["tests_used"] if row["tests_used"] else None
         return {"alpha": ALPHA, "method": "LORD++",

@@ -6,7 +6,9 @@ import dataclasses
 import json
 import logging
 import math
-from datetime import date, timedelta
+import threading
+import time
+from datetime import date, datetime, timedelta, timezone
 
 import pytest
 
@@ -16,7 +18,7 @@ from book.analyst.gateway import LLMGateway
 from book.analyst.prompts import DIGEST_NOTES, EVENT_RISK
 from book.analyst.providers import (AnthropicProvider, OpenAIProvider, ProviderError,
                                     ProviderResult, build_provider, read_api_key)
-from tests.test_analyst_fixtures import (LLM, PASS, SESSION, VETO, FakeClock, FakeProvider,
+from tests.test_analyst_fixtures import (LLM, NOW, PASS, SESSION, VETO, FakeClock, FakeProvider,
                                          decision_packet, timeout)
 
 SECRET = "sk-test-SECRET-0123456789"
@@ -73,8 +75,74 @@ def test_timeout_and_error_are_audited_and_do_not_disable_later_calls(tmp_path):
     rows = gateway.audit.rows()
     assert [row["status"] for row in rows] == statuses
     assert "fake timeout" in rows[0]["error"] and "boom" in rows[1]["error"]
-    assert rows[0]["response_text"] is None and rows[0]["cost_usd"] == 0
+    assert rows[0]["response_text"] is None
     assert gateway.audit.verify_chain() == (True, None)
+
+
+def test_attempts_without_a_usage_report_are_charged_the_worst_case(tmp_path):
+    """A failed or timed-out call may have been billed, and a provider that
+    reports nothing, zero or a negative count must not empty the budget."""
+    def reply(tokens_in, tokens_out):
+        return ProviderResult(text=json.dumps(PASS), model="m", input_tokens=tokens_in,
+                              output_tokens=tokens_out)
+    gateway = _gateway(tmp_path, FakeProvider([timeout(), RuntimeError("boom"), reply(0, 0),
+                                               reply(-500_000, -500_000), reply(None, None),
+                                               reply(700, None), reply(True, 5), reply(700, 5)]))
+    statuses = [_risk_call(gateway).status for _ in range(8)]
+    assert statuses == ["timeout", "error"] + ["ok"] * 6
+    rows = gateway.audit.rows()
+    estimate, cost = _worst_case()
+    estimate -= LLM.max_output_tokens
+    worst = (estimate, LLM.max_output_tokens)
+    charged = [(row["input_tokens"], row["output_tokens"]) for row in rows]
+    assert charged == [worst] * 5 + [(700, LLM.max_output_tokens), worst, (700, 5)]
+    assert all(row["cost_usd"] == pytest.approx(cost) for row in rows[:5])
+    assert all("usage not reported, charged the worst case" in row["error"] for row in rows[:7])
+    assert "fake timeout" in rows[0]["error"] and rows[7]["error"] is None
+    tokens, spent = gateway.audit.usage(date(2026, 12, 10))
+    assert tokens == sum(a + b for a, b in charged) and spent > 0
+
+
+def test_silent_or_failing_provider_still_fills_the_budget(tmp_path):
+    silent = ProviderResult(text=json.dumps(PASS), model="m", input_tokens=0, output_tokens=0)
+    for name, default in [("silent", silent), ("down", timeout())]:
+        llm = dataclasses.replace(LLM, daily_token_budget=3 * _worst_case()[0])
+        provider = FakeProvider(default=default)
+        gateway = LLMGateway(provider, AuditLog(tmp_path / f"{name}.sqlite3"), llm, FakeClock())
+        statuses = [_risk_call(gateway).status for _ in range(10)]
+        assert statuses[3:] == ["refused_budget"] * 7 and len(provider.calls) == 3
+        assert gateway.audit.usage(date(2026, 12, 10))[0] <= llm.daily_token_budget
+
+
+@pytest.mark.parametrize("result", [
+    ProviderResult(text="notes", model="m", input_tokens=None, output_tokens=None),
+    ProviderResult(text="notes", model="m", input_tokens=5, output_tokens=5, raw={"t": float("nan")}),
+    ProviderResult(text="notes", model="m", input_tokens=5, output_tokens=5, raw={"t": NOW}),
+    ProviderResult(text="notes", model="m", input_tokens=5, output_tokens=5, raw={"t": b"\xff"}),
+    ProviderResult(text=None, model=None, input_tokens="many", output_tokens=5, raw=object()),
+])
+def test_an_answered_call_always_leaves_its_audit_row(tmp_path, result):
+    """Whatever the provider hands back after the call was made, the gateway
+    neither raises nor skips the row."""
+    provider = FakeProvider([result])
+    gateway = _gateway(tmp_path, provider)
+    outcome = gateway.call(job="digest", template=DIGEST_NOTES,
+                           payload={"session_date": SESSION, "report": "r"}, links={})
+    [row] = gateway.audit.rows()
+    assert outcome.seq == 1 and row["status"] == outcome.status and row["input_tokens"] > 0
+    assert outcome.status == ("error" if result.text is None else "ok")
+    stored = json.loads(row["response_json"])
+    assert stored == result.raw or "unserialisable" in stored
+    assert gateway.audit.verify_chain() == (True, None)
+
+
+def test_links_that_cannot_be_stored_fail_before_any_spend(tmp_path):
+    provider = FakeProvider([PASS])
+    gateway = _gateway(tmp_path, provider)
+    with pytest.raises(ValueError):
+        gateway.call(job="event_risk", template=EVENT_RISK, payload=_risk_payload(),
+                     links={**LINKS, "client_order_id": float("nan")})
+    assert provider.calls == [] and gateway.audit.rows() == []
 
 
 @pytest.mark.parametrize("reply", [
@@ -92,6 +160,11 @@ def test_timeout_and_error_are_audited_and_do_not_disable_later_calls(tmp_path):
     "would_veto: true",                             # not JSON
     '```json\n{"would_veto": true}\n```',
     '{"would_veto": true, "category": "none", "confidence": NaN, "rationale": "x"}',
+    # A repeated key: json.loads alone would silently keep the last value.
+    '{"would_veto": true, "would_veto": false, "category": "none", "confidence": 0.5, "rationale": "x"}',
+    '{"would_veto": true, "category": "none", "confidence": 7, "confidence": 0.5, "rationale": "x"}',
+    # A lone surrogate, written as a JSON escape, is not text a report or a database can hold.
+    '{"would_veto": true, "category": "earnings", "confidence": 0.5, "rationale": "due [1] \\ud83d"}',
 ])
 def test_strict_validation_marks_bad_replies_invalid(tmp_path, reply):
     gateway = _gateway(tmp_path, FakeProvider([reply]))
@@ -122,7 +195,8 @@ def test_awkward_replies_are_still_audited(tmp_path):
     gateway = _gateway(tmp_path, FakeProvider(["bad \ud83d text", "   ", PASS]))
     notes = dict(job="digest", template=DIGEST_NOTES, payload={"session_date": SESSION, "report": "r"},
                  links={})
-    assert gateway.call(**notes).ok
+    first = gateway.call(**notes)
+    assert first.ok and first.text == "bad \\ud83d text"      # what the caller gets is writable text
     assert gateway.call(**notes).status == "invalid_output"
     assert gateway.call(**notes, validate=crash).status == "invalid_output"
     rows = gateway.audit.rows()
@@ -166,6 +240,44 @@ def test_budget_resets_on_the_next_new_york_day(tmp_path):
     assert _risk_call(gateway).status == "ok"
 
 
+def test_budget_day_is_the_new_york_day_not_the_utc_day(tmp_path):
+    llm = dataclasses.replace(LLM, daily_token_budget=_worst_case()[0] + 50)
+    clock = FakeClock(datetime(2026, 12, 10, 23, 30, tzinfo=timezone.utc))      # 18:30 New York
+    gateway = LLMGateway(FakeProvider(default=PASS), AuditLog(tmp_path / "audit.sqlite3"), llm, clock)
+    assert _risk_call(gateway).status == "ok"
+    clock.now = datetime(2026, 12, 11, 1, 0, tzinfo=timezone.utc)      # 20:00 New York, same budget day
+    assert _risk_call(gateway).status == "refused_budget"
+    clock.now = datetime(2026, 12, 11, 5, 30, tzinfo=timezone.utc)     # 00:30 New York, the next one
+    assert _risk_call(gateway).status == "ok"
+
+
+def test_concurrent_callers_cannot_pass_the_budget_together(tmp_path):
+    """The budget check and the audit row are one step: with room for one
+    call, eight simultaneous callers get one call and seven refusals."""
+    class SlowProvider(FakeProvider):
+        def complete(self, **kwargs):
+            time.sleep(0.05)
+            return super().complete(**kwargs)
+
+    llm = dataclasses.replace(LLM, daily_token_budget=_worst_case()[0] + 50)
+    provider = SlowProvider(default=PASS)
+    path = tmp_path / "audit.sqlite3"
+    statuses: list[str] = []
+
+    def work() -> None:        # each caller has its own gateway, as two processes would
+        gateway = LLMGateway(provider, AuditLog(path), llm, FakeClock())
+        statuses.append(_risk_call(gateway).status)
+    threads = [threading.Thread(target=work) for _ in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert sorted(statuses) == ["ok"] + ["refused_budget"] * 7 and len(provider.calls) == 1
+    log = AuditLog(path)
+    assert log.usage(date(2026, 12, 10))[0] <= llm.daily_token_budget
+    assert len(log.rows()) == 8 and log.verify_chain() == (True, None)
+
+
 def test_key_never_reaches_audit_or_logs(tmp_path, caplog):
     """Even a failure whose own message quotes the key is stored scrubbed."""
     httpx = pytest.importorskip("httpx")
@@ -194,6 +306,10 @@ def test_read_api_key_from_env_or_file(tmp_path):
     assert read_api_key({"BOOK_LLM_API_KEY_FILE": str(secret_file)}) == SECRET
     with pytest.raises(ProviderError):
         read_api_key({})
+    secret_file.write_bytes(b"\xff\xfe" + SECRET.encode())
+    with pytest.raises(ProviderError, match="not UTF-8") as raised:
+        read_api_key({"BOOK_LLM_API_KEY_FILE": str(secret_file)})
+    assert raised.value.__cause__ is None and SECRET not in str(raised.value)
     with pytest.raises(ProviderError):
         build_provider(LLM, {"ANTHROPIC_API_KEY": "must-not-be-used"})
 
@@ -275,3 +391,70 @@ def test_openai_request_shape_and_parsing(tmp_path):
     assert "tools" not in body and body["reasoning_effort"] == "low"
     row = gateway.audit.rows()[0]
     assert (row["input_tokens"], row["output_tokens"], row["model_returned"]) == (200, 30, "gpt-test")
+
+
+def test_answered_but_unreadable_replies_keep_their_payload_and_are_charged(tmp_path):
+    """A 200 reply the provider code cannot read is still an answered, possibly
+    billed call: the audit row holds the payload and the budget is charged."""
+    pytest.importorskip("openai")
+    pytest.importorskip("anthropic")
+    empty = {"id": "chatcmpl-2", "object": "chat.completion", "created": 1, "model": "gpt-test",
+             "choices": [], "usage": {"prompt_tokens": 1000, "completion_tokens": 500,
+                                      "total_tokens": 1500}}
+    no_usage = {"id": "chatcmpl-3", "object": "chat.completion", "created": 1, "model": "gpt-test",
+                "choices": [{"index": 0, "finish_reason": "stop",
+                             "message": {"role": "assistant", "content": json.dumps(PASS)}}],
+                "usage": None}
+    odd = {"error": "upstream proxy says no"}
+    gateway = _gateway(tmp_path, OpenAIProvider(SECRET, http_client=_transport([], empty)))
+    assert _risk_call(gateway).status == "error"
+    gateway.provider = OpenAIProvider(SECRET, http_client=_transport([], no_usage))
+    assert _risk_call(gateway).status == "ok"
+    gateway.provider = AnthropicProvider(SECRET, http_client=_transport([], odd))
+    assert _risk_call(gateway).status == "error"
+    first, second, third = gateway.audit.rows()
+    assert "reply could not be read: IndexError" in first["error"]
+    assert json.loads(first["response_json"])["usage"]["prompt_tokens"] == 1000
+    assert json.loads(third["response_json"]) == odd and "could not be read" in third["error"]
+    assert json.loads(second["response_json"])["id"] == "chatcmpl-3"
+    assert second["error"] == "usage not reported, charged the worst case"
+    for row in (first, second, third):
+        assert row["output_tokens"] == LLM.max_output_tokens and row["cost_usd"] > 0
+    assert SECRET.encode() not in gateway.audit.path.read_bytes()
+
+
+def test_endpoint_and_identity_never_come_from_the_environment(tmp_path, monkeypatch):
+    """A stray SDK variable must not send the book's key and prompts elsewhere."""
+    pytest.importorskip("openai")
+    pytest.importorskip("anthropic")
+    for name, value in [("ANTHROPIC_BASE_URL", "https://other.example.invalid"),
+                        ("ANTHROPIC_AUTH_TOKEN", "ambient-token"),
+                        ("OPENAI_BASE_URL", "https://other.example.invalid/v1"),
+                        ("OPENAI_ORG_ID", "org-ambient"), ("OPENAI_PROJECT_ID", "proj-ambient")]:
+        monkeypatch.setenv(name, value)
+    seen: list = []
+    client = _transport(seen, {})
+    for provider in (AnthropicProvider(SECRET, http_client=client),
+                     OpenAIProvider(SECRET, http_client=client)):
+        assert provider._client.max_retries == 1        # no SDK retries beyond one
+        with pytest.raises(ProviderError):
+            provider.complete(system="s", user="u", model="m", max_output_tokens=10,
+                              timeout_seconds=5)
+    anthropic_request, openai_request = seen
+    assert str(anthropic_request.url) == "https://api.anthropic.com/v1/messages"
+    assert str(openai_request.url) == "https://api.openai.com/v1/chat/completions"
+    assert "authorization" not in anthropic_request.headers
+    assert not {"openai-organization", "openai-project"} & set(openai_request.headers)
+
+
+def test_anthropic_cache_tokens_count_as_input(tmp_path):
+    pytest.importorskip("anthropic")
+    reply = {"id": "msg_3", "type": "message", "role": "assistant", "model": "claude-opus-5-5",
+             "content": [{"type": "text", "text": json.dumps(PASS)}], "stop_reason": "end_turn",
+             "stop_sequence": None,
+             "usage": {"input_tokens": 100, "cache_creation_input_tokens": 30,
+                       "cache_read_input_tokens": 7, "output_tokens": 9}}
+    gateway = _gateway(tmp_path, AnthropicProvider(SECRET, http_client=_transport([], reply)))
+    assert _risk_call(gateway).ok
+    row = gateway.audit.rows()[0]
+    assert (row["input_tokens"], row["output_tokens"]) == (137, 9)

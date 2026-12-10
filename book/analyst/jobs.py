@@ -94,117 +94,179 @@ def _model_section(gateway: LLMGateway | None, heading: str, *, job: str, templa
 
 # ---- daily digest ----
 
-def deterministic_digest(decision_packet: Mapping[str, Any] | None,
-                         close_packet: Mapping[str, Any]) -> str:
-    """The digest built from the packets alone, with no model involved."""
-    close = close_packet
+Packet = Mapping[str, Any]
+
+
+def _flagged(close: Packet) -> list[Mapping[str, Any]]:
+    return [e for e in close["events"] if e.get("level") in ("warning", "critical")]
+
+
+def _unfilled(close: Packet) -> list[Mapping[str, Any]]:
+    return [o for o in close["orders"] if o.get("filled_qty") != o.get("qty")]
+
+
+def _mismatches(close: Packet) -> list[Mapping[str, Any]]:
+    return [m for m in close["reconciliation"].get("mismatches") or [] if isinstance(m, dict)]
+
+
+def _reconciled(close: Packet) -> bool:
+    return close["reconciliation"].get("ok") is True and not _mismatches(close)
+
+
+def _attention_section(decision: Packet | None, close: Packet) -> list[str]:
+    """What the operator must look at.  It comes first so that it survives
+    the trimming of the notification."""
+    lines = []
+    if decision is None:
+        lines.append("- No decision packet for this session, so skipped trades are not explained. "
+                     f"Once it is in the outbox, rebuild with `python -m book.analyst run --date "
+                     f"{close['session_date']} --job digest --force`.")
+    if not _reconciled(close):
+        symbols = ", ".join(_cell(m.get("symbol")) for m in _mismatches(close))
+        lines.append(f"- Reconciliation MISMATCH: {symbols or 'no symbols listed'}.")
+    unfilled = _unfilled(close)
+    if unfilled:
+        lines.append(f"- {len(unfilled)} order(s) not filled in full: " + ", ".join(
+            f"{_cell(o.get('symbol'))} {_cell(o.get('status'))}" for o in unfilled) + ".")
+    missed = close["schedule"].get("missed_sessions") or []
+    if missed:
+        lines.append("- Missed sessions: " + ", ".join(_cell(day) for day in missed) + ".")
+    levels = [e.get("level") for e in _flagged(close)]
+    if levels:
+        lines.append(f"- Events: {levels.count('critical')} critical, {levels.count('warning')} "
+                     "warning (listed under Warnings).")
+    return lines or ["Nothing."]
+
+
+def _account_section(decision: Packet | None, close: Packet) -> list[str]:
     account = close["account"]
     equity, previous = account.get("equity"), account.get("last_equity")
     ratio = _ratio(equity, previous)
     change = _num(None if ratio is None else ratio - 1, "{:+.2%}")
-    lines = [f"# Daily digest: {close['session_date']}", "",
-             f"Risk mode: {_cell(close['risk_mode'])}. Close packet {_cell(close['run_id'])} "
-             f"generated at {_cell(close['generated_at'])}.", "",
-             "## Account and exposure", "",
-             f"- Equity {_num(equity)} (previous close {_num(previous)}, change {change}), "
+    lines = [f"- Equity {_num(equity)} (previous close {_num(previous)}, change {change}), "
              f"cash {_num(account.get('cash'))}.",
              f"- Exposure after the close: {_exposure(close['exposure'], equity)}."]
-    decisions: list[Mapping[str, Any]] = []
-    if decision_packet is None:
-        lines.append("- WARNING: no decision packet was found for this session.")
-    else:
-        decisions = decision_packet["decisions"]
-        planned_equity = decision_packet["account"].get("equity")
-        lines += [f"- Planned at the decision, before: "
-                  f"{_exposure(decision_packet['exposure_before'], planned_equity)}.",
-                  f"- Planned at the decision, after: "
-                  f"{_exposure(decision_packet['exposure_after'], planned_equity)}."]
+    if decision is None:
+        return lines + ["- WARNING: no decision packet was found for this session."]
+    planned_equity = decision["account"].get("equity")
+    return lines + [f"- Planned at the decision, before: "
+                    f"{_exposure(decision['exposure_before'], planned_equity)}.",
+                    f"- Planned at the decision, after: "
+                    f"{_exposure(decision['exposure_after'], planned_equity)}."]
 
-    lines += ["", "## Orders and fills", ""]
+
+def _orders_section(decision: Packet | None, close: Packet) -> list[str]:
     orders = close["orders"]
-    if orders:
-        lines += _table(
-            ["Order", "Symbol", "Side", "Qty", "Filled", "Avg price", "Ref price", "Official close",
-             "Slip vs ref (bps)", "Slip vs close (bps)", "Status"],
-            [[o.get("client_order_id"), o.get("symbol"), o.get("side"), o.get("qty"),
-              o.get("filled_qty"), _num(o.get("filled_avg_price")), _num(o.get("ref_price")),
-              _num(o.get("official_close")), _bps(o.get("slippage_bps_vs_ref")),
-              _bps(o.get("slippage_bps_vs_close")), o.get("status")] for o in orders])
-        lines.append("")
-        lines += [f"- Not filled in full: {_cell(o.get('symbol'))} {_cell(o.get('side'))} "
-                  f"{o.get('filled_qty')}/{o.get('qty')}, status {_cell(o.get('status'))}"
-                  + (f", reason: {_cell(o['reject_reason'])}" if o.get("reject_reason") else "")
-                  for o in orders if o.get("filled_qty") != o.get("qty")]
-        slips = [o["slippage_bps_vs_close"] for o in orders
-                 if _num(o.get("slippage_bps_vs_close")) != "n/a"]
-        if slips:
-            lines.append(f"- Mean slippage against the official close: {_bps(sum(slips) / len(slips))} "
-                         f"bps over {len(slips)} filled order(s); positive is worse than the close.")
-    else:
-        lines.append("No orders.")
+    if not orders:
+        return ["No orders."]
+    lines = _table(
+        ["Order", "Symbol", "Side", "Qty", "Filled", "Avg price", "Ref price", "Official close",
+         "Slip vs ref (bps)", "Slip vs close (bps)", "Status"],
+        [[o.get("client_order_id"), o.get("symbol"), o.get("side"), o.get("qty"),
+          o.get("filled_qty"), _num(o.get("filled_avg_price")), _num(o.get("ref_price")),
+          _num(o.get("official_close")), _bps(o.get("slippage_bps_vs_ref")),
+          _bps(o.get("slippage_bps_vs_close")), o.get("status")] for o in orders])
+    lines.append("")
+    lines += [f"- Not filled in full: {_cell(o.get('symbol'))} {_cell(o.get('side'))} "
+              f"{o.get('filled_qty')}/{o.get('qty')}, status {_cell(o.get('status'))}"
+              + (f", reason: {_cell(o['reject_reason'])}" if o.get("reject_reason") else "")
+              for o in _unfilled(close)]
+    slips = [o["slippage_bps_vs_close"] for o in orders
+             if _num(o.get("slippage_bps_vs_close")) != "n/a"]
+    if slips:
+        lines.append(f"- Mean slippage against the official close: {_bps(sum(slips) / len(slips))} "
+                     f"bps over {len(slips)} filled order(s); positive is worse than the close.")
+    return lines
 
-    lines += ["", "## Lots opened", ""]
+
+def _opened_section(decision: Packet | None, close: Packet) -> list[str]:
     opened = close["opened_lots"]
-    lines += _table(["Lot", "Sleeve", "Symbol", "Side", "Qty", "Entry price"],
-                    [[lot.get("lot_id"), lot.get("sleeve"), lot.get("symbol"), lot.get("side"),
-                      lot.get("qty"), _num(lot.get("entry_price"))] for lot in opened]) \
-        if opened else ["None."]
+    if not opened:
+        return ["None."]
+    return _table(["Lot", "Sleeve", "Symbol", "Side", "Qty", "Entry price"],
+                  [[lot.get("lot_id"), lot.get("sleeve"), lot.get("symbol"), lot.get("side"),
+                    lot.get("qty"), _num(lot.get("entry_price"))] for lot in opened])
 
-    lines += ["", "## Lots closed", ""]
+
+def _closed_section(decision: Packet | None, close: Packet) -> list[str]:
     closed = close["closed_lots"]
+    lines = ["None."]
     if closed:
-        lines += _table(
+        lines = _table(
             ["Lot", "Sleeve", "Symbol", "Side", "Qty", "Entry", "Exit", "Days", "Exit reason", "PnL",
              "PnL (bps)", "Benchmark (bps)", "Excess (bps)"],
             [[lot.get("lot_id"), lot.get("sleeve"), lot.get("symbol"), lot.get("side"), lot.get("qty"),
               _num(lot.get("entry_price")), _num(lot.get("exit_price")), lot.get("holding_days"),
               lot.get("exit_reason"), _num(lot.get("pnl")), _bps(lot.get("pnl_bps")),
               _bps(lot.get("benchmark_bps")), _bps(lot.get("excess_bps"))] for lot in closed])
-        lines.append("")
         pnl = [lot["pnl"] for lot in closed if _num(lot.get("pnl")) != "n/a"]
-        lines.append(f"- Realised pnl on {len(closed)} closed lot(s): {_num(sum(pnl))}. Bps are signed "
-                     "in the lot's favour; excess is over the benchmark for the same sessions.")
-    else:
-        lines.append("None.")
-    open_lots = close["open_lots"]
-    lines += ["", f"Open lots after the close: {len(open_lots)}."]
+        lines += ["", f"- Realised pnl on {len(closed)} closed lot(s): {_num(sum(pnl))}. Bps are "
+                      "signed in the lot's favour; excess is over the benchmark for the same sessions."]
+    return lines + ["", f"Open lots after the close: {len(close['open_lots'])}."]
 
-    lines += ["", "## Skipped trades", ""]
+
+def _skips_section(decision: Packet | None, close: Packet) -> list[str]:
+    if decision is None:
+        return ["Unknown: no decision packet."]
     skips: dict[str, list[Mapping[str, Any]]] = {}
-    for decision in decisions:
-        if decision["action"] == "skip":
-            skips.setdefault(str(decision.get("reason") or "unspecified"), []).append(decision)
+    for item in decision["decisions"]:
+        if item["action"] == "skip":
+            skips.setdefault(str(item.get("reason") or "unspecified"), []).append(item)
+    lines: list[str] = []
     for reason in sorted(skips):
         lines += [f"### {_cell(reason)} ({len(skips[reason])})", ""]
         lines += [f"- {_cell(d['symbol'])} ({_cell(d['sleeve'])}, {_cell(d.get('side'))}): "
                   f"{_cell(d.get('detail') or 'no explanation recorded', 400)}" for d in skips[reason]]
         lines.append("")
-    if not skips:
-        lines.append("None." if decision_packet is not None else "Unknown: no decision packet.")
+    return lines or ["None."]
 
-    reconciliation = close["reconciliation"]
-    mismatches = [m for m in reconciliation.get("mismatches") or [] if isinstance(m, dict)]
-    lines += ["", "## Reconciliation", ""]
-    if reconciliation.get("ok") is True and not mismatches:
-        lines.append("OK: the journal's lots match the broker's positions.")
-    else:
-        lines += [f"MISMATCH: {len(mismatches)} symbol(s) differ between the journal and the broker.",
-                  ""]
-        lines += _table(["Symbol", "Journal qty", "Broker qty"],
-                        [[m.get("symbol"), m.get("journal_qty"), m.get("broker_qty")]
-                         for m in mismatches])
 
+def _reconciliation_section(decision: Packet | None, close: Packet) -> list[str]:
+    if _reconciled(close):
+        return ["OK: the journal's lots match the broker's positions."]
+    mismatches = _mismatches(close)
+    return [f"MISMATCH: {len(mismatches)} symbol(s) differ between the journal and the broker.", "",
+            *_table(["Symbol", "Journal qty", "Broker qty"],
+                    [[m.get("symbol"), m.get("journal_qty"), m.get("broker_qty")] for m in mismatches])]
+
+
+def _schedule_section(decision: Packet | None, close: Packet) -> list[str]:
     schedule = close["schedule"]
     missed = schedule.get("missed_sessions") or []
-    lines += ["", "## Schedule", "",
-              f"Close runs completed: {schedule.get('close_runs_completed')} of "
-              f"{schedule.get('sessions_expected')} expected sessions. Missed: "
-              + (", ".join(_cell(day) for day in missed) if missed else "none") + "."]
+    return [f"Close runs completed: {schedule.get('close_runs_completed')} of "
+            f"{schedule.get('sessions_expected')} expected sessions. Missed: "
+            + (", ".join(_cell(day) for day in missed) if missed else "none") + "."]
 
-    flagged = [e for e in close["events"] if e.get("level") in ("warning", "critical")]
-    lines += ["", "## Warnings", ""]
-    lines += [f"- [{_cell(e.get('level'))}] {_cell(e.get('ts'))} {_cell(e.get('kind'))}: "
-              f"{_cell(e.get('message'), 400)}" for e in flagged] or ["None."]
+
+def _warnings_section(decision: Packet | None, close: Packet) -> list[str]:
+    return [f"- [{_cell(e.get('level'))}] {_cell(e.get('ts'))} {_cell(e.get('kind'))}: "
+            f"{_cell(e.get('message'), 400)}" for e in _flagged(close)] or ["None."]
+
+
+_SECTIONS: tuple[tuple[str, Callable[[Packet | None, Packet], list[str]]], ...] = (
+    ("Needs attention", _attention_section), ("Account and exposure", _account_section),
+    ("Orders and fills", _orders_section), ("Lots opened", _opened_section),
+    ("Lots closed", _closed_section), ("Skipped trades", _skips_section),
+    ("Reconciliation", _reconciliation_section), ("Schedule", _schedule_section),
+    ("Warnings", _warnings_section))
+
+
+def deterministic_digest(decision_packet: Packet | None, close_packet: Packet) -> str:
+    """The digest built from the packets alone, with no model involved.  Each
+    section is built on its own, so a field of an unexpected shape costs that
+    section and never the whole report."""
+    close = close_packet
+    lines = [f"# Daily digest: {close['session_date']}", "",
+             f"Risk mode: {_cell(close['risk_mode'])}. Close packet {_cell(close['run_id'])} "
+             f"generated at {_cell(close['generated_at'])}."]
+    for heading, build in _SECTIONS:
+        lines += ["", f"## {heading}", ""]
+        try:
+            lines += build(decision_packet, close)
+        except Exception as exc:   # noqa: BLE001 - observability fails open
+            log.exception("digest: section %r could not be built", heading)
+            lines.append(f"Section unavailable: {type(exc).__name__} while reading the packets. "
+                         "Check the outbox files by hand.")
     return "\n".join(lines) + "\n"
 
 
@@ -297,8 +359,11 @@ def review_trades(close_packet: Mapping[str, Any],
 
 # ---- log triage ----
 
-def _triage_validator(indices: Sequence[int]) -> Callable[[Any], list[dict[str, Any]]]:
-    """Strict validator: exactly one well-formed item for every listed event."""
+def _triage_validator(count: int) -> Callable[[Any], list[dict[str, Any]]]:
+    """Strict validator: exactly one well-formed item for each of the events
+    the template numbered 1 to ``count``."""
+    indices = list(range(1, count + 1))
+
     def validate(data: Any) -> list[dict[str, Any]]:
         items = require_object(data, ("items",))["items"]
         if not isinstance(items, list):
@@ -307,11 +372,11 @@ def _triage_validator(indices: Sequence[int]) -> Callable[[Any], list[dict[str, 
         for item in items:
             item = require_object(item, ("index", "category", "likely_cause", "operator_action"))
             clean.append({
-                "index": require_int(item["index"], "index", min(indices), max(indices)),
+                "index": require_int(item["index"], "index", 1, count),
                 "category": require_choice(item["category"], "category", TRIAGE_CATEGORIES),
                 "likely_cause": require_text(item["likely_cause"], "likely_cause", 200),
                 "operator_action": require_text(item["operator_action"], "operator_action", 200)})
-        if sorted(item["index"] for item in clean) != sorted(indices):
+        if sorted(item["index"] for item in clean) != indices:
             raise ValueError("there must be exactly one item per listed event")
         return sorted(clean, key=lambda item: item["index"])
     return validate
@@ -321,16 +386,15 @@ def triage_events(close_packet: Mapping[str, Any], *, gateway: LLMGateway | None
     """Triage of the session's warning and critical events: a plain listing,
     then the model's category, likely cause and operator action per event."""
     session = close_packet["session_date"]
-    flagged = [e for e in close_packet["events"] if e.get("level") in ("warning", "critical")]
+    flagged = _flagged(close_packet)
     lines = [f"# Log triage: {session}", ""]
     if not flagged:
         return "\n".join(lines + ["No warning or critical events.", ""])
-    events = [{"index": number, **event} for number, event in enumerate(flagged, start=1)]
     lines += [f"{number}. [{_cell(e.get('level'))}] {_cell(e.get('ts'))} {_cell(e.get('kind'))}: "
               f"{_cell(e.get('message'), 500)}" for number, e in enumerate(flagged, start=1)]
-    if len(events) > MAX_TRIAGE_EVENTS:
+    if len(flagged) > MAX_TRIAGE_EVENTS:
         lines += ["", f"Only the first {MAX_TRIAGE_EVENTS} events were sent to the model."]
-    events = events[:MAX_TRIAGE_EVENTS]
+    events = flagged[:MAX_TRIAGE_EVENTS]       # the template numbers them 1, 2, 3, ...
 
     def render(items: list[dict[str, Any]]) -> str:
         return "\n".join(_table(["Event", "Category", "Likely cause", "Operator action"],
@@ -341,4 +405,4 @@ def triage_events(close_packet: Mapping[str, Any], *, gateway: LLMGateway | None
         gateway, "Triage", job="triage", template=LOG_TRIAGE,
         payload={"session_date": session, "events": events}, links={"session_date": session},
         render=render, json_schema=TRIAGE_SCHEMA,
-        validate=_triage_validator([event["index"] for event in events]))
+        validate=_triage_validator(len(events)))

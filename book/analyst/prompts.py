@@ -8,9 +8,11 @@ template sends the facts from the packets and tells the model to answer
 
 All text that did not come from this code (headlines, summaries, broker and
 log messages, even the trader's own strings) is data.  It is length-capped,
-its angle brackets are escaped so it cannot close a block, and it is placed
-inside ``<facts>`` or ``<untrusted_data>`` blocks that the system prompt
-tells the model never to take instructions from.
+its angle brackets are escaped so it cannot close a block, its line breaks are
+removed so it cannot forge a further numbered item, and it is placed inside
+``<facts>`` or ``<untrusted_data>`` blocks that the system prompt tells the
+model never to take instructions from.  Items are numbered by the templates,
+never by the data.
 """
 
 from __future__ import annotations
@@ -53,10 +55,12 @@ class Template:
     max_output_tokens: int | None = None
 
 
-def clean(value: Any, limit: int = MAX_FIELD_CHARS) -> str:
-    """Make a piece of outside text safe to embed: drop control characters,
-    cap the length (visibly) and escape angle brackets."""
-    text = "".join(ch if ch in "\n\t" or ch.isprintable() else " " for ch in str(value))
+def clean(value: Any, limit: int = MAX_FIELD_CHARS, *, multiline: bool = False) -> str:
+    """Make a piece of outside text safe to embed: turn control characters
+    into spaces (line breaks too, unless ``multiline``), cap the length
+    (visibly) and escape angle brackets."""
+    keep = "\n" if multiline else ""
+    text = "".join(ch if ch in keep or ch.isprintable() else " " for ch in str(value))
     if len(text) > limit:
         text = f"{text[:limit]} [truncated {len(text) - limit} chars]"
     return text.replace("<", "&lt;").replace(">", "&gt;")
@@ -92,12 +96,16 @@ def _news_lines(items: Sequence[Mapping[str, Any]]) -> list[str]:
     return lines
 
 
+def _session_line(payload: Mapping[str, Any]) -> str:
+    return f"Session date: {clean(payload['session_date'], 20)} (New York)."
+
+
 def _render_event_risk(payload: Mapping[str, Any]) -> str:
     decision = payload["decision"]
     news = payload["news"]
     return "\n\n".join([
-        f"Session date: {payload['session_date']} (New York). The decision was generated at "
-        f"{payload['generated_at']}; every news item was created before that time.",
+        f"{_session_line(payload)} The decision was generated at "
+        f"{clean(payload['generated_at'], 40)}; every news item was created before that time.",
         "The planned entry:",
         facts_block(decision),
         f"News items supplied for {clean(decision.get('symbol', ''), 20)} ({len(news)}):",
@@ -131,9 +139,9 @@ Your verdict is recorded for a later study and does not change the order.""",
 
 def _render_digest(payload: Mapping[str, Any]) -> str:
     return "\n\n".join([
-        f"Session date: {payload['session_date']} (New York).",
+        _session_line(payload),
         "The deterministic end-of-day report produced by the trading system:",
-        f"<facts>\n{clean(payload['report'], MAX_FACTS_CHARS)}\n</facts>",
+        f"<facts>\n{clean(payload['report'], MAX_FACTS_CHARS, multiline=True)}\n</facts>",
         "Write the analyst notes.",
     ])
 
@@ -154,7 +162,7 @@ Markdown, without a top-level title.""",
 
 def _render_review(payload: Mapping[str, Any]) -> str:
     return "\n\n".join([
-        f"Session date: {payload['session_date']} (New York).",
+        _session_line(payload),
         f"Lots closed today ({len(payload['lots'])}), each with the plan recorded at entry and "
         "the outcome:",
         facts_block(payload["lots"]),
@@ -178,11 +186,12 @@ top-level title.""",
 
 
 def _render_triage(payload: Mapping[str, Any]) -> str:
-    lines = [f"[{event['index']}] ts={clean(event.get('ts', ''), 40)} "
+    lines = [f"[{number}] ts={clean(event.get('ts', ''), 40)} "
              f"level={clean(event.get('level', ''), 20)} kind={clean(event.get('kind', ''), 80)} "
-             f"message: {clean(event.get('message', ''), 500)}" for event in payload["events"]]
+             f"message: {clean(event.get('message', ''), 500)}"
+             for number, event in enumerate(payload["events"], start=1)]
     return "\n\n".join([
-        f"Session date: {payload['session_date']} (New York).",
+        _session_line(payload),
         f"Warning and critical events from the trader's journal ({len(lines)}):",
         untrusted_block(lines),
         "Classify every event and reply with the JSON object.",

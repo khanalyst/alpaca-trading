@@ -14,15 +14,17 @@ from pathlib import Path
 
 import pytest
 
+from book.alerts import build_notifier
 from book.analyst import cli, service
+from book.analyst import event_risk as er
 from book.analyst.audit import AuditLog
 from book.analyst.gateway import LLMGateway
-from book.analyst.service import (AnalystPaths, build_gateway, job_status, process_date,
-                                  recent_sessions, refuse_broker_credentials, serve)
+from book.analyst.service import (AnalystPaths, build_gateway, job_status, overlooked_sessions,
+                                  process_date, recent_sessions, refuse_broker_credentials, serve)
 from book.config import LLMConfig, load_config
 from book.store import atomic_write_json
 from tests.test_analyst_fixtures import (LLM, NOW, PASS, SESSION, SPEC, TRIAGE_OK, VETO, FakeClock,
-                                         FakeProvider, close_packet, decision_packet)
+                                         FakeProvider, close_packet, decision_packet, timeout)
 
 REPO = Path(__file__).resolve().parents[1]
 
@@ -81,21 +83,47 @@ def test_full_session_writes_reports_and_sends_the_digest(tmp_path):
     assert "| 1 | broker |" in (reports / "triage.md").read_text()
     [(level, title, body, key)] = notifier.sent
     assert (level, title, key) == ("info", f"Book digest {SESSION}", f"analyst-digest:{SESSION}")
-    assert body == digest                               # short enough to send whole
+    assert body.startswith(digest[:1500]) and "## Needs attention" in body
     assert [row["job"] for row in gateway.audit.rows()] == ["event_risk", "event_risk", "digest",
                                                             "review", "triage"]
     assert gateway.audit.verify_chain() == (True, None)
     assert not list(tmp_path.rglob("*.tmp"))
 
 
-def test_long_digest_is_trimmed_for_the_notification(tmp_path, monkeypatch):
-    monkeypatch.setattr(service, "DIGEST_BODY_CHARS", 400)
+def test_digest_is_sent_whole_when_short_and_trimmed_with_a_pointer_when_long(tmp_path, monkeypatch):
     paths, notifier = _paths(tmp_path), FakeNotifier()
     _write(paths)
     _process(paths, None, notifier, llm=LLMConfig(), jobs=("digest",))
     path = paths.analyst_dir / "reports" / SESSION / "digest.md"
-    body = notifier.sent[0][2]
-    assert body == f"{path.read_text()[:400]}\n[trimmed; full digest: {path}]"
+    text, body = path.read_text(), notifier.sent[0][2]
+    note = f"\n[trimmed; full digest: {path}]"
+    assert len(text) > service.DIGEST_BODY_CHARS and len(body) == service.DIGEST_BODY_CHARS
+    assert body == text[:service.DIGEST_BODY_CHARS - len(note)] + note
+    monkeypatch.setattr(service, "DIGEST_BODY_CHARS", len(text))
+    _process(paths, None, notifier, llm=LLMConfig(), jobs=("digest",), force=True)
+    assert notifier.sent[1][2] == text
+
+
+def test_the_real_notifier_delivers_the_attention_block_and_the_pointer(tmp_path):
+    """The notifier cuts every body at its own limit; what the operator must
+    see, and the note that the text was trimmed, have to arrive all the same."""
+    delivered: list[str] = []
+
+    def sender(url, data, headers) -> int:
+        delivered.append(json.loads(data)["text"])
+        return 200
+    notifier = build_notifier({"BOOK_ALERT_WEBHOOK_URL": "https://hooks.example.invalid/x"},
+                              sender=sender)
+    paths = _paths(tmp_path)
+    _write(paths)
+    assert _process(paths, None, notifier, llm=LLMConfig(), jobs=("digest",)) == {"digest": "done"}
+    path = paths.analyst_dir / "reports" / SESSION / "digest.md"
+    [text] = delivered
+    assert len(path.read_text()) > len(text)            # the digest really was too long to send whole
+    for expected in ["Reconciliation MISMATCH: XLE", "1 order(s) not filled in full: NVDA rejected",
+                     "Missed sessions: 2026-11-27", "1 critical, 1 warning"]:
+        assert expected in text, expected
+    assert text.endswith(f"[trimmed; full digest: {path}]")
 
 
 def test_each_job_runs_once_unless_forced(tmp_path):
@@ -106,13 +134,50 @@ def test_each_job_runs_once_unless_forced(tmp_path):
     calls = len(gateway.provider.calls)
     assert _process(paths, gateway, notifier) == {job: "done" for job in service.JOBS}
     assert len(gateway.provider.calls) == calls and len(notifier.sent) == 1
-    gateway.provider.script = [VETO, PASS]          # a forced re-run cannot re-roll a valid verdict
+    gateway.provider.script = [VETO, PASS]          # a forced re-run does not even ask again
     assert _process(paths, gateway, notifier, jobs=("event_risk",), force=True) == {"event_risk": "done"}
-    assert len(gateway.provider.calls) == calls + 2
+    assert len(gateway.provider.calls) == calls
     stored = json.loads((paths.analyst_dir / "reports" / SESSION / "event_risk.json").read_text())
     assert {v["symbol"]: v["would_veto"] for v in stored["verdicts"]} == {
         "IWM": False, "SPY": False, "NVDA": True}
     assert len(notifier.sent) == 1
+
+
+def test_failed_verdicts_are_reported_and_a_forced_rerun_asks_only_for_them(tmp_path):
+    """The job runs once, so an outage at decision time must not pass in
+    silence; the forced re-run then spends calls only where a verdict is open."""
+    paths, notifier = _paths(tmp_path), FakeNotifier()
+    _write(paths, close=False)
+    gateway = _gateway(paths, [PASS, timeout()])
+    assert _process(paths, gateway, notifier, jobs=("event_risk",)) == {"event_risk": "done"}
+    [(level, title, body, key)] = notifier.sent
+    assert (level, key) == ("warning", f"analyst-event-risk-open:{SESSION}")
+    assert "1 of 3 entry decision(s) have no final verdict (1 error)" in body
+    assert f"run --date {SESSION} --job event-risk --force" in body
+    assert _process(paths, gateway, notifier, jobs=("event_risk",)) == {"event_risk": "done"}
+    assert len(gateway.provider.calls) == 2 and len(notifier.sent) == 1   # once only, no retry loop
+    gateway.provider.script = [VETO]
+    _process(paths, gateway, notifier, jobs=("event_risk",), force=True)
+    rows = gateway.audit.rows()
+    assert [(json.loads(row["links_json"])["decision_id"].split("/")[2], row["status"])
+            for row in rows] == [("SPY", "ok"), ("NVDA", "timeout"), ("NVDA", "ok")]
+    stored = {v.symbol: (v.status, v.would_veto, v.audit_seq)
+              for v in er.load_verdicts(paths.analyst_db, SESSION)}
+    assert stored == {"SPY": ("ok", False, 1), "NVDA": ("ok", True, 3), "IWM": ("no_data", False, None)}
+    assert len(notifier.sent) == 1                      # nothing is open any more
+
+
+def test_forced_rerun_reaches_the_decisions_the_call_cap_left_out(tmp_path, monkeypatch):
+    monkeypatch.setattr(er, "MAX_EVENT_RISK_CALLS", 1)
+    paths, notifier = _paths(tmp_path), FakeNotifier()
+    _write(paths, close=False)
+    gateway = _gateway(paths)
+    gateway.provider.default = PASS
+    _process(paths, gateway, notifier, jobs=("event_risk",))
+    assert "(1 not_evaluated)" in notifier.sent[0][2]
+    _process(paths, gateway, notifier, jobs=("event_risk",), force=True)
+    assert len(gateway.provider.calls) == 2
+    assert {v.status for v in er.load_verdicts(paths.analyst_db, SESSION)} == {"ok", "no_data"}
 
 
 def test_jobs_wait_for_their_packet(tmp_path):
@@ -194,6 +259,121 @@ def test_unreadable_and_bad_decision_packets(tmp_path):
     assert _process(paths, gateway, notifier)["event_risk"] == "bad_packet"
 
 
+def _write_raw(paths: AnalystPaths, name: str, packet: dict, old: str, new: str) -> None:
+    """Write a packet whose JSON text has ``old`` replaced by ``new`` (for
+    text that ``json.dumps`` would not produce by itself)."""
+    text = json.dumps(packet)
+    assert old in text
+    (paths.outbox_dir / SESSION).mkdir(parents=True, exist_ok=True)
+    (paths.outbox_dir / SESSION / name).write_text(text.replace(old, new))
+
+
+def test_lone_surrogates_in_packets_and_replies_do_not_lose_a_report(tmp_path):
+    """A lone surrogate (here as a JSON escape) in a broker message, a
+    headline or the model's reply once made every later write fail."""
+    paths, notifier = _paths(tmp_path), FakeNotifier()
+    close = close_packet()
+    close["orders"][1]["reject_reason"] = "no shares SURROGATE"
+    close["events"][1]["message"] = "rejected SURROGATE"
+    decision = decision_packet()
+    decision["news"]["SPY"][0]["headline"] = "Fed SURROGATE"
+    _write_raw(paths, "close.json", close, "SURROGATE", "\\ud83d")
+    _write_raw(paths, "decision.json", decision, "SURROGATE", "\\udc80")
+    bad_verdict = json.dumps({**VETO, "rationale": "due [1] SURROGATE"}).replace("SURROGATE", "\\ud83d")
+    gateway = _gateway(paths, [PASS, bad_verdict, "Notes \ud83d end.", "Review.", TRIAGE_OK])
+    assert _process(paths, gateway, notifier) == {job: "done" for job in service.JOBS}
+    reports = paths.analyst_dir / "reports" / SESSION
+    assert "Notes \\ud83d end." in (reports / "digest.md").read_text()
+    assert "reason: no shares \\ud83d" in (reports / "digest.md").read_text()
+    assert "rejected \\ud83d" in (reports / "triage.md").read_text()
+    verdicts = {v.symbol: v.status for v in er.load_verdicts(paths.analyst_db, SESSION)}
+    assert verdicts == {"SPY": "ok", "NVDA": "invalid", "IWM": "no_data"}   # the valid one is kept
+    sent = json.loads(gateway.audit.rows()[0]["request_json"])["user"]
+    sent.encode("utf-8")                                # the prompt itself can be sent
+    assert "Fed \\udc80" in sent and not list(tmp_path.rglob("*.tmp"))
+
+
+def test_packets_with_numbers_that_are_not_plain_json_are_bad_packets(tmp_path):
+    """NaN as a client_order_id once reached the audit links after a paid call."""
+    paths, notifier = _paths(tmp_path), FakeNotifier()
+    decision = decision_packet()
+    decision["decisions"][1]["client_order_id"] = "NOT-A-NUMBER"
+    gateway = _gateway(paths, [PASS, PASS])
+    for literal in ("NaN", "-Infinity", "1e999"):
+        _write_raw(paths, "decision.json", decision, '"NOT-A-NUMBER"', literal)
+        assert _process(paths, gateway, notifier, jobs=("event_risk",)) == {"event_risk": "bad_packet"}
+    assert gateway.provider.calls == [] and gateway.audit.rows() == []
+
+
+def test_a_report_that_cannot_be_written_leaves_no_temp_file(tmp_path):
+    target = tmp_path / "reports" / "digest.md"
+    with pytest.raises(UnicodeEncodeError):
+        service._write_text(target, "bad \ud83d")
+    assert list(target.parent.iterdir()) == []
+    service._write_text(target, "good")
+    assert [item.name for item in target.parent.iterdir()] == ["digest.md"]
+
+
+@pytest.mark.parametrize("llm_on", [False, True])
+def test_unreadable_audit_log_does_not_stop_the_digest(tmp_path, monkeypatch, llm_on):
+    """The deterministic digest must not depend on the audit database; a log
+    that cannot be read is itself the critical finding."""
+    paths, notifier = _paths(tmp_path), FakeNotifier()
+    _write(paths)
+    gateway = None
+    if llm_on:
+        gateway = _gateway(paths, ["Digest notes."])
+
+        def locked(self):
+            raise sqlite3.OperationalError("database is locked")
+        monkeypatch.setattr(AuditLog, "verify_chain", locked)
+    else:
+        paths.analyst_dir.mkdir(parents=True)
+        paths.audit_db.write_text("this is not a database")
+    llm = LLM if llm_on else LLMConfig()
+    assert _process(paths, gateway, notifier, llm=llm, jobs=("digest",)) == {"digest": "done"}
+    digest = (paths.analyst_dir / "reports" / SESSION / "digest.md").read_text()
+    assert "## Reconciliation" in digest and ("Digest notes." in digest) is llm_on
+    assert "WARNING: The LLM audit log could not be read for verification" in digest
+    assert [(sent[0], sent[1]) for sent in notifier.sent] == [
+        ("critical", "Analyst audit log failed verification"), ("info", f"Book digest {SESSION}")]
+
+
+def test_a_truncated_audit_log_raises_the_critical_alert(tmp_path):
+    paths, notifier = _paths(tmp_path), FakeNotifier()
+    _write(paths)
+    gateway = _gateway(paths, list(SCRIPT))
+    _process(paths, gateway, notifier, jobs=("event_risk",))
+    with closing(sqlite3.connect(paths.audit_db)) as db:
+        db.execute("DROP TRIGGER llm_calls_no_delete")
+        db.execute("DELETE FROM llm_calls")             # which would also reset the day's budget
+        db.commit()
+    _process(paths, None, notifier, llm=LLMConfig(), jobs=("digest",))
+    assert ("critical", "Analyst audit log failed verification") in [(s[0], s[1]) for s in notifier.sent]
+    digest = paths.analyst_dir / "reports" / SESSION / "digest.md"
+    assert "hash chain is broken at row 1" in digest.read_text()
+    paths.audit_db.unlink()                             # removing the file is no way round it
+    _process(paths, None, notifier, llm=LLMConfig(), jobs=("digest",), force=True)
+    assert "audit log is missing although its anchor file is still there" in digest.read_text()
+    env = {"BOOK_CONFIG": str(REPO / "config.yaml"), "BOOK_RUNTIME_DIR": str(tmp_path),
+           "BOOK_ANALYST_DIR": str(paths.analyst_dir)}
+    assert cli.main(["verify-audit"], env=env) == 1 and not paths.audit_db.exists()
+
+
+def test_review_reads_the_entry_day_decision_packet_from_the_outbox(tmp_path):
+    paths = _paths(tmp_path)
+    _write(paths)
+    entry = decision_packet()
+    entry["session_date"] = "2026-12-07"
+    entry["decisions"][0].update(symbol="QQQ", lot_id="20261207-etf_dip_buy-QQQ", reason="rsi_below",
+                                 detail="Entered: RSI(2) 4.4 is below 10.")
+    atomic_write_json(paths.outbox_dir / "2026-12-07" / "decision.json", entry)
+    _process(paths, None, FakeNotifier(), llm=LLMConfig(), jobs=("review",))
+    review = (paths.analyst_dir / "reports" / SESSION / "review.md").read_text()
+    assert "Plan at entry: reason rsi_below" in review and "RSI(2) 4.4 is below 10." in review
+    assert "the entry decision is not on file" not in review
+
+
 def test_a_failing_job_is_recorded_alerted_and_does_not_stop_the_others(tmp_path, monkeypatch):
     paths, notifier = _paths(tmp_path), FakeNotifier()
     _write(paths)
@@ -231,9 +411,10 @@ def test_serve_survives_bad_sessions_and_internal_errors(tmp_path, monkeypatch):
     _write(paths, session="2026-12-09")
     (paths.outbox_dir / "2026-12-09" / "close.json").write_text("garbage")
     (paths.outbox_dir / "notes").mkdir()
-    _write(paths, session="2026-11-01")                 # older than the lookback: ignored
+    _write(paths, session="2026-11-01")                 # older than the lookback: left to the operator
     assert recent_sessions(paths.outbox_dir, NOW) == ["2026-12-09", SESSION]
     assert recent_sessions(tmp_path / "missing", NOW) == []
+    assert overlooked_sessions(paths, NOW) == ["2026-11-01"]
     real, passes, sleeps = service.process_date, [], []
 
     def flaky(session_date, **kwargs):
@@ -250,7 +431,14 @@ def test_serve_survives_bad_sessions_and_internal_errors(tmp_path, monkeypatch):
     assert job_status(paths, "digest", "2026-12-09")[0] == "bad_packet"
     assert job_status(paths, "event_risk", "2026-12-09")[0] == "done"
     assert job_status(paths, "digest", "2026-11-01") is None
-    assert [s[1] for s in notifier.sent] == [f"Book digest {SESSION}"]
+    # The skipped session is announced once, not on every pass, and stops being
+    # announced once the operator has run it.
+    assert [(s[0], s[1]) for s in notifier.sent] == [
+        ("info", f"Book digest {SESSION}"), ("warning", "Analyst left older sessions unprocessed")]
+    assert "2026-11-01" in notifier.sent[1][2] and "run --date" in notifier.sent[1][2]
+    real("2026-11-01", paths=paths, llm=LLMConfig(), gateway=None, notifier=FakeNotifier(),
+         clock=FakeClock())
+    assert overlooked_sessions(paths, NOW) == []
 
 
 # ---- trust zones ----
@@ -303,6 +491,9 @@ def test_build_gateway_off_or_without_a_key(tmp_path, caplog):
     with caplog.at_level(logging.ERROR):
         assert build_gateway(LLM, {}, paths, FakeClock()) is None
     assert "continuing without it" in caplog.text and not paths.audit_db.exists()
+    key_file = tmp_path / "key"
+    key_file.write_bytes(b"\xff\xfe")                   # an unreadable key is one more key problem
+    assert build_gateway(LLM, {"BOOK_LLM_API_KEY_FILE": str(key_file)}, paths, FakeClock()) is None
 
 
 # ---- command line (repository config: LLM disabled, so nothing is called) ----
@@ -334,6 +525,29 @@ def test_cli_run_budget_verify_and_study(tmp_path, capsys):
     assert not (REPO / "runtime").exists()
 
 
+def test_cli_commands_that_only_read_create_no_database(tmp_path, capsys):
+    code, out = _cli(tmp_path, capsys, "event-risk-study")
+    assert code == 0 and "Verdicts recorded: 0" in out
+    for action in (["list"], ["summary"], ["show", "H0001"]):
+        code, out = _cli(tmp_path, capsys, "hypotheses", *action)
+        assert code == 0 and "not created yet" in out
+    assert _cli(tmp_path, capsys, "budget")[0] == 0
+    assert not list((tmp_path / "runtime").rglob("*.sqlite3*"))
+    assert _cli(tmp_path, capsys, "verify-audit")[1].count("not created yet") == 2
+
+
+def test_cli_reports_an_unreadable_audit_database_without_a_traceback(tmp_path, capsys):
+    analyst = tmp_path / "runtime" / "analyst"
+    analyst.mkdir(parents=True)
+    (analyst / "audit.sqlite3").write_text("this is not a database")
+    code, out = _cli(tmp_path, capsys, "verify-audit")
+    assert code == 1 and "audit log: BROKEN, cannot be read (DatabaseError" in out
+    assert "hypothesis registry: not created yet" in out
+    env = {"BOOK_CONFIG": str(REPO / "config.yaml"), "BOOK_RUNTIME_DIR": str(tmp_path / "runtime")}
+    assert cli.main(["budget"], env=env) == 2
+    assert "database problem (DatabaseError" in capsys.readouterr().err
+
+
 def test_cli_analyst_dir_override():
     config = load_config(REPO / "config.yaml")
     paths = cli.resolve_paths(config, REPO / "config.yaml",
@@ -347,7 +561,8 @@ def test_cli_hypotheses_flow(tmp_path, capsys):
     spec_file = tmp_path / "spec.json"
     spec_file.write_text(json.dumps(SPEC))
     code, out = _cli(tmp_path, capsys, "hypotheses", "add", "--file", str(spec_file), "--origin", "human")
-    assert (code, out.strip()) == (0, "H0001")
+    identifier, head = out.splitlines()
+    assert (code, identifier) == (0, "H0001") and head.startswith("registry head: row 1, hash ")
     assert "H0001  proposed" in _cli(tmp_path, capsys, "hypotheses", "list")[1]
     assert "level 0.0" in _cli(tmp_path, capsys, "hypotheses", "register", "H0001")[1]
     assert json.loads(_cli(tmp_path, capsys, "hypotheses", "show", "H0001")[1])["state"] == "registered"

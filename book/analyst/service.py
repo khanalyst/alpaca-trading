@@ -27,8 +27,8 @@ from ..config import LLMConfig
 from ..interfaces import Notifier
 from ..models import NEW_YORK
 from ..store import atomic_write_json
-from .audit import AuditLog, utc_iso
-from .event_risk import event_risk, load_verdicts, store_verdicts
+from .audit import AuditLog, removed_log, utc_iso
+from .event_risk import FINAL_STATUSES, event_risk, load_verdicts, store_verdicts
 from .gateway import LLMGateway
 from .jobs import build_digest, review_trades, triage_events
 from .packets import PacketError, load_packet
@@ -39,8 +39,8 @@ log = logging.getLogger(__name__)
 JOBS = ("event_risk", "digest", "review", "triage")
 _PACKET_KIND = {"event_risk": "decision", "digest": "close", "review": "close", "triage": "close"}
 POLL_SECONDS = 30
-LOOKBACK_DAYS = 5                   # the loop ignores older sessions; use ``run --date`` for those
-DIGEST_BODY_CHARS = 3500
+LOOKBACK_DAYS = 5                   # the loop leaves older sessions to ``run --date`` and says so
+DIGEST_BODY_CHARS = 1800            # under the notifier's own cut of 1,900 characters
 BROKER_ENV = ("ALPACA_API_KEY", "ALPACA_SECRET_KEY", "ALPACA_SECRETS_FILE")
 
 
@@ -116,8 +116,11 @@ def _record(paths: AnalystPaths, job: str, session_date: str, status: str, sha: 
 def _write_text(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    temp.write_text(text, encoding="utf-8")
-    os.replace(temp, path)
+    try:
+        temp.write_text(text, encoding="utf-8")
+        os.replace(temp, path)
+    finally:
+        temp.unlink(missing_ok=True)
 
 
 # ---- the jobs ----
@@ -130,15 +133,44 @@ def _optional_decision(paths: AnalystPaths, session_date: str) -> dict[str, Any]
         return None
 
 
-def _run_event_risk(packet: Mapping[str, Any], paths: AnalystPaths, gateway: LLMGateway) -> str:
+def _run_event_risk(packet: Mapping[str, Any], paths: AnalystPaths, gateway: LLMGateway,
+                    notifier: Notifier) -> str:
+    """Ask for the verdicts this session still lacks.  The job itself runs
+    once, so decisions left without a final verdict (failed, invalid or over
+    the cap) are reported to the operator, who can force a re-run for them."""
     session = packet["session_date"]
-    store_verdicts(paths.analyst_db, event_risk(packet, gateway=gateway))
+    settled = {verdict.decision_id for verdict in load_verdicts(paths.analyst_db, session)
+               if verdict.status in FINAL_STATUSES}
+    store_verdicts(paths.analyst_db, event_risk(packet, gateway=gateway, settled=settled))
     stored = load_verdicts(paths.analyst_db, session)
     atomic_write_json(paths.report(session, "event_risk.json"), {
         "schema": 1, "session_date": session, "observe_only": True,
         "note": "Recorded for later study. These verdicts never reach the trader.",
         "verdicts": [asdict(verdict) for verdict in stored]})
-    return f"{len(stored)} verdict(s)"
+    unsettled = [verdict.status for verdict in stored if verdict.status not in FINAL_STATUSES]
+    if unsettled:
+        counts = ", ".join(f"{unsettled.count(status)} {status}" for status in sorted(set(unsettled)))
+        notifier.send("warning", f"Event-risk verdicts missing for {session}",
+                      f"{len(unsettled)} of {len(stored)} entry decision(s) have no final verdict "
+                      f"({counts}). Retry only those with: python -m book.analyst run --date "
+                      f"{session} --job event-risk --force", key=f"analyst-event-risk-open:{session}")
+    return f"{len(stored)} verdict(s), {len(unsettled)} without a final verdict"
+
+
+def _audit_warning(paths: AnalystPaths) -> str | None:
+    """Why the audit log fails verification, or None when it is intact or not
+    there yet.  A log that cannot be read at all counts as failed, and never
+    stops the digest."""
+    if removed_log(paths.audit_db):
+        return "The LLM audit log is missing although its anchor file is still there."
+    if not paths.audit_db.exists():
+        return None
+    try:
+        ok, bad = AuditLog(paths.audit_db).verify_chain()
+    except Exception as exc:   # noqa: BLE001 - the digest must not depend on the audit database
+        log.exception("digest: the audit log could not be verified")
+        return f"The LLM audit log could not be read for verification ({type(exc).__name__})."
+    return None if ok else f"The LLM audit log's hash chain is broken at row {bad}."
 
 
 def _run_digest(packet: Mapping[str, Any], paths: AnalystPaths, llm: LLMConfig,
@@ -146,17 +178,15 @@ def _run_digest(packet: Mapping[str, Any], paths: AnalystPaths, llm: LLMConfig,
     session = packet["session_date"]
     text = build_digest(_optional_decision(paths, session), packet,
                         gateway=gateway if llm.digest else None)
-    if paths.audit_db.exists():
-        ok, bad = AuditLog(paths.audit_db).verify_chain()
-        if not ok:
-            warning = f"The LLM audit log's hash chain is broken at row {bad}."
-            text += f"\n**WARNING: {warning}**\n"
-            notifier.send("critical", "Analyst audit log failed verification", warning,
-                          key=f"analyst-audit:{session}")
+    warning = _audit_warning(paths)
+    if warning:
+        text += f"\n**WARNING: {warning}**\n"
+        notifier.send("critical", "Analyst audit log failed verification", warning,
+                      key=f"analyst-audit:{session}")
     path = paths.report(session, "digest.md")
     _write_text(path, text)
-    body = text if len(text) <= DIGEST_BODY_CHARS else (
-        f"{text[:DIGEST_BODY_CHARS]}\n[trimmed; full digest: {path}]")
+    note = f"\n[trimmed; full digest: {path}]"
+    body = text if len(text) <= DIGEST_BODY_CHARS else text[:DIGEST_BODY_CHARS - len(note)] + note
     notifier.send("info", f"Book digest {session}", body, key=f"analyst-digest:{session}")
     return str(path)
 
@@ -197,7 +227,7 @@ def process_date(session_date: str, *, paths: AnalystPaths, llm: LLMConfig,
         "triage": lambda packet: _run_triage(packet, paths, llm, gateway),
     }
     if gateway is not None and llm.event_risk_observe:
-        runners["event_risk"] = lambda packet: _run_event_risk(packet, paths, gateway)
+        runners["event_risk"] = lambda packet: _run_event_risk(packet, paths, gateway, notifier)
     results: dict[str, str] = {}
     for job in jobs:
         kind = _PACKET_KIND[job]
@@ -232,17 +262,35 @@ def process_date(session_date: str, *, paths: AnalystPaths, llm: LLMConfig,
     return results
 
 
-def recent_sessions(outbox_dir: Path, now: datetime) -> list[str]:
-    """Outbox session directories from the last ``LOOKBACK_DAYS`` days."""
+def _outbox_sessions(outbox_dir: Path, now: datetime) -> tuple[list[str], list[str]]:
+    """Outbox session directories: those before the lookback window, and
+    those inside it."""
     earliest = now.astimezone(NEW_YORK).date() - timedelta(days=LOOKBACK_DAYS)
-    found = []
+    older: list[str] = []
+    recent: list[str] = []
     for entry in outbox_dir.iterdir() if outbox_dir.is_dir() else ():
         try:
-            if entry.is_dir() and date.fromisoformat(entry.name) >= earliest:
-                found.append(entry.name)
+            if entry.is_dir():
+                (recent if date.fromisoformat(entry.name) >= earliest else older).append(entry.name)
         except ValueError:
             continue
-    return sorted(found)
+    return sorted(older), sorted(recent)
+
+
+def recent_sessions(outbox_dir: Path, now: datetime) -> list[str]:
+    """Outbox session directories from the last ``LOOKBACK_DAYS`` days."""
+    return _outbox_sessions(outbox_dir, now)[1]
+
+
+def overlooked_sessions(paths: AnalystPaths, now: datetime) -> list[str]:
+    """Outbox sessions older than the window for which no job has ever run.
+    The loop will not pick these up, so the operator has to be told."""
+    older = _outbox_sessions(paths.outbox_dir, now)[0]
+    if not older:
+        return []
+    with closing(_state_db(paths)) as db:
+        seen = {row[0] for row in db.execute("SELECT DISTINCT session_date FROM job_runs")}
+    return [session for session in older if session not in seen]
 
 
 def serve(*, paths: AnalystPaths, llm: LLMConfig, gateway: LLMGateway | None, notifier: Notifier,
@@ -252,11 +300,24 @@ def serve(*, paths: AnalystPaths, llm: LLMConfig, gateway: LLMGateway | None, no
     one pass can end the loop."""
     log.info("analyst serving: outbox %s, reports under %s, LLM %s", paths.outbox_dir,
              paths.analyst_dir, "on" if gateway is not None else "off")
+    reported: set[str] = set()          # overlooked sessions already announced by this process
     while not stop():
         try:
-            for session_date in recent_sessions(paths.outbox_dir, clock()):
+            now = clock()
+            for session_date in recent_sessions(paths.outbox_dir, now):
                 process_date(session_date, paths=paths, llm=llm, gateway=gateway,
                              notifier=notifier, clock=clock)
+            overlooked = [day for day in overlooked_sessions(paths, now) if day not in reported]
+            if overlooked:
+                reported.update(overlooked)
+                listed = ", ".join(overlooked[:10]) + (" and more" if len(overlooked) > 10 else "")
+                log.warning("%d session(s) older than %d days were never processed: %s",
+                            len(overlooked), LOOKBACK_DAYS, listed)
+                notifier.send("warning", "Analyst left older sessions unprocessed",
+                              f"{len(overlooked)} outbox session(s) are older than {LOOKBACK_DAYS} "
+                              f"days and have no reports: {listed}. Run each with: python -m "
+                              "book.analyst run --date YYYY-MM-DD",
+                              key=f"analyst-overlooked:{overlooked[-1]}")
         except Exception:   # noqa: BLE001 - the loop must survive anything
             log.exception("analyst pass failed; continuing")
         sleep(POLL_SECONDS)

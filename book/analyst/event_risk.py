@@ -9,19 +9,22 @@ result only justifies a human review, because blocking is not implemented.
 
 from __future__ import annotations
 
+import logging
 import re
 import sqlite3
 from contextlib import closing
 from dataclasses import asdict, dataclass, fields
 from datetime import date
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Collection, Mapping, Sequence
 
 from .audit import utc_iso
 from .gateway import (LLMGateway, require_bool, require_choice, require_number, require_object,
                       require_text)
 from .packets import PacketError, load_packet
 from .prompts import EVENT_RISK
+
+log = logging.getLogger(__name__)
 
 MAX_EVENT_RISK_CALLS = 40          # per session, highest notional first
 MAX_NEWS_ITEMS = 10
@@ -39,7 +42,7 @@ EVENT_RISK_SCHEMA = {
     "additionalProperties": False,
 }
 _KEYS = ("would_veto", "category", "confidence", "rationale")
-_FINAL = ("ok", "no_data")          # a verdict in one of these states is never replaced
+FINAL_STATUSES = ("ok", "no_data")  # a verdict in one of these states is never replaced
 
 
 def validate_verdict(data: Any) -> dict[str, Any]:
@@ -79,19 +82,24 @@ class Verdict:
 def _notional(decision: Mapping[str, Any]) -> float:
     try:
         return abs(float(decision.get("qty") or 0) * float(decision.get("ref_price") or 0))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return 0.0
 
 
-def event_risk(decision_packet: Mapping[str, Any], *, gateway: LLMGateway) -> list[Verdict]:
+def event_risk(decision_packet: Mapping[str, Any], *, gateway: LLMGateway,
+               settled: Collection[str] = ()) -> list[Verdict]:
     """One verdict per ENTER decision, largest notional first.  Decisions
-    without news get a "no_data" verdict without a model call."""
+    without news get a "no_data" verdict without a model call.  Decisions
+    whose id is in ``settled`` already hold a final verdict: they are left
+    out, so a re-run spends its calls only on the ones still open."""
     session = decision_packet["session_date"]
     news = decision_packet.get("news") or {}
-    entries = [d for d in decision_packet["decisions"] if d["action"] in ("enter_long", "enter_short")]
+    entries = [d for d in decision_packet["decisions"]
+               if d["action"] in ("enter_long", "enter_short") and d["decision_id"] not in settled]
     entries.sort(key=lambda d: (-_notional(d), d["decision_id"]))
     verdicts: list[Verdict] = []
     calls = 0
+    halted = False                      # set when a call could not be audited: stop spending
     for decision in entries:
         symbol, sleeve = decision["symbol"], decision["sleeve"]
         lot_id = decision.get("lot_id") or f"{session.replace('-', '')}-{sleeve}-{symbol}"
@@ -103,6 +111,8 @@ def event_risk(decision_packet: Mapping[str, Any], *, gateway: LLMGateway) -> li
         if not items:
             status, rationale = "no_data", "no news supplied"
             answer.update(would_veto=False, category="unknown")
+        elif halted:
+            status, rationale = "error", "not attempted: an earlier call could not be completed"
         elif calls >= MAX_EVENT_RISK_CALLS:
             status, rationale = "not_evaluated", "over the per-session call cap"
         else:
@@ -110,19 +120,26 @@ def event_risk(decision_packet: Mapping[str, Any], *, gateway: LLMGateway) -> li
             facts = {key: decision.get(key) for key in (
                 "symbol", "sleeve", "group", "sector", "action", "side", "qty", "ref_price",
                 "reason", "detail", "strength", "signal")}
-            outcome = gateway.call(
-                job="event_risk", template=EVENT_RISK, links=links,
-                payload={"session_date": session, "generated_at": decision_packet["generated_at"],
-                         "decision": facts, "news": items},
-                json_schema=EVENT_RISK_SCHEMA, validate=validate_verdict)
-            seq = outcome.seq
-            if outcome.ok:
-                status, rationale = "ok", outcome.data["rationale"]
-                answer = {key: outcome.data[key] for key in answer}
-            elif outcome.status == "invalid_output":
-                status, rationale = "invalid", "the reply failed validation"
+            try:
+                outcome = gateway.call(
+                    job="event_risk", template=EVENT_RISK, links=links,
+                    payload={"session_date": session, "generated_at": decision_packet["generated_at"],
+                             "decision": facts, "news": items},
+                    json_schema=EVENT_RISK_SCHEMA, validate=validate_verdict)
+            except Exception as exc:   # noqa: BLE001 - keep the verdicts already paid for
+                log.exception("event risk: the call for %s could not be completed",
+                              decision["decision_id"])
+                halted = True
+                status, rationale = "error", f"the call could not be completed ({type(exc).__name__})"
             else:
-                status, rationale = "error", f"the call did not complete ({outcome.status})"
+                seq = outcome.seq
+                if outcome.ok:
+                    status, rationale = "ok", outcome.data["rationale"]
+                    answer = {key: outcome.data[key] for key in answer}
+                elif outcome.status == "invalid_output":
+                    status, rationale = "invalid", "the reply failed validation"
+                else:
+                    status, rationale = "error", f"the call did not complete ({outcome.status})"
         verdicts.append(Verdict(
             decision_id=decision["decision_id"], session_date=session, symbol=symbol, sleeve=sleeve,
             side=str(decision.get("side") or ""), client_order_id=decision.get("client_order_id"),
@@ -157,13 +174,16 @@ def store_verdicts(db_path: Path | str, verdicts: Sequence[Verdict]) -> None:
     sql = (f"INSERT INTO event_risk ({', '.join(_COLUMNS)}) "
            f"VALUES ({', '.join('?' for _ in _COLUMNS)}) "
            f"ON CONFLICT(decision_id) DO UPDATE SET {updates} "
-           f"WHERE event_risk.status NOT IN {_FINAL!r}")
+           f"WHERE event_risk.status NOT IN {FINAL_STATUSES!r}")
     with closing(_connect(db_path)) as db, db:
         db.executemany(sql, [tuple(asdict(verdict).values()) for verdict in verdicts])
 
 
 def load_verdicts(db_path: Path | str, session_date: str | None = None) -> list[Verdict]:
-    """Stored verdicts, optionally for one session, in decision order."""
+    """Stored verdicts, optionally for one session, in decision order.
+    Reading never creates the database."""
+    if not Path(db_path).exists():
+        return []
     where, params = ("WHERE session_date = ?", (session_date,)) if session_date else ("", ())
     with closing(_connect(db_path)) as db:
         rows = db.execute(f"SELECT * FROM event_risk {where} ORDER BY session_date, decision_id",

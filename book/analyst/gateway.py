@@ -4,6 +4,10 @@ Every job calls ``LLMGateway.call``.  It checks the daily budget first, times
 the call, turns every failure into an audited outcome instead of an exception
 (so one timeout cannot disable later calls), validates structured replies with
 the job's strict validator, and appends exactly one audit row per attempt.
+
+The budget counts what a call may have cost, not only what the provider says:
+an attempt that reached the provider without a usable usage report (a failure,
+a timeout, missing or impossible counts) is charged its worst case.
 """
 
 from __future__ import annotations
@@ -17,7 +21,7 @@ from typing import Any, Callable, Mapping
 
 from ..config import LLMConfig
 from ..models import NEW_YORK
-from .audit import AuditLog
+from .audit import AuditLog, canonical_json, storable
 from .prompts import Template
 from .providers import Provider, ProviderResult
 
@@ -57,6 +61,8 @@ def require_bool(value: Any, name: str) -> bool:
 def require_text(value: Any, name: str, max_chars: int) -> str:
     if not isinstance(value, str) or not value.strip() or len(value) > max_chars:
         raise ValueError(f"{name} must be a non-empty string of at most {max_chars} characters")
+    if storable(value) != value:
+        raise ValueError(f"{name} holds a lone surrogate, which is not valid text")
     return value
 
 
@@ -79,8 +85,56 @@ def require_int(value: Any, name: str, low: int, high: int) -> int:
     return value
 
 
-def _reject_constant(token: str) -> Any:
-    raise ValueError(f"non-finite number {token} in reply")
+def _parse_reply(text: str) -> Any:
+    """Strict JSON: no NaN or Infinity, and no object that repeats a key
+    (``json.loads`` alone would silently keep the last value)."""
+    def constant(token: str) -> Any:
+        raise ValueError(f"non-finite number {token} in reply")
+
+    def unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        members = dict(pairs)
+        if len(members) != len(pairs):
+            raise ValueError("an object in the reply repeats a key")
+        return members
+
+    return json.loads(text, parse_constant=constant, object_pairs_hook=unique)
+
+
+def _judge(stop: str, text: str, validate: Callable[[Any], Any] | None,
+           ) -> tuple[str, str | None, Any]:
+    """``(status, error, data)`` for a reply the provider returned."""
+    if stop == "refusal":
+        return "error", "the model declined to answer (refusal)", None
+    if validate is None:
+        if not text.strip():
+            return "invalid_output", "empty reply", None
+        return "ok", "reply was cut off at the output token cap" if stop == "length" else None, None
+    try:
+        if stop == "length":
+            raise ValueError("reply was cut off at the output token cap")
+        data = validate(_parse_reply(text))
+        canonical_json(data)            # a decision the audit log cannot store is not valid
+    except Exception as exc:   # noqa: BLE001 - any validation failure is audited
+        return "invalid_output", f"{type(exc).__name__}: {exc}", None
+    return "ok", None, data
+
+
+def _json_safe(value: Any) -> Any:
+    """``value`` when the audit log can store it as JSON, else its ``repr``
+    under a marker key, so an odd provider payload never costs the audit row."""
+    try:
+        canonical_json(value)
+    except (TypeError, ValueError, RecursionError):
+        return {"unserialisable": repr(value)}
+    return value
+
+
+def _charged(reported: Any, worst_case: int, lowest: int) -> tuple[int, bool]:
+    """The provider's token count and True when it is a usable report, else
+    the worst case and False."""
+    if isinstance(reported, int) and not isinstance(reported, bool) and reported >= lowest:
+        return reported, True
+    return worst_case, False
 
 
 class LLMGateway:
@@ -105,7 +159,9 @@ class LLMGateway:
         """Render ``template`` with ``payload``, call the model once and audit
         the attempt.  With ``validate`` the reply must be JSON that the
         validator accepts (it raises ``ValueError`` otherwise); nothing is
-        coerced.  Never raises for a provider or validation failure."""
+        coerced.  Never raises for a provider or validation failure, whatever
+        the provider returns; ``links`` that cannot be stored are refused with
+        ``ValueError`` before anything is spent."""
         config = self.config
         user = template.render(payload)
         max_output = template.max_output_tokens or config.max_output_tokens
@@ -114,57 +170,60 @@ class LLMGateway:
                    "params": {"model": config.model, "max_output_tokens": max_output,
                               "timeout_seconds": config.timeout_seconds, "effort": template.effort,
                               "json_schema": json_schema}}
-        now = self.now()
-        record = dict(ts=now, job=job, template_id=template.id, template_version=template.version,
-                      provider=self.provider.name, model_requested=config.model, request=request,
-                      links=links)
+        canonical_json(dict(links))     # links that cannot be stored fail here, before any spend
+        with self.audit.exclusive():    # budget check, call and audit row are one step
+            now = self.now()
+            record = dict(ts=now, job=job, template_id=template.id,
+                          template_version=template.version, provider=self.provider.name,
+                          model_requested=config.model, request=request, links=links)
+            refusal = self._budget_refusal(now, estimated_input, max_output)
+            if refusal:
+                seq = self.audit.append(
+                    **record, model_returned=None, response_text=None, response=None,
+                    input_tokens=0, output_tokens=0, cost_usd=0.0, latency_ms=0,
+                    status="refused_budget", error=refusal, decision=None)
+                return CallOutcome("refused_budget", "", None, seq)
 
-        refusal = self._budget_refusal(now, estimated_input, max_output)
-        if refusal:
-            seq = self.audit.append(**record, model_returned=None, response_text=None, response=None,
-                                    input_tokens=0, output_tokens=0, cost_usd=0.0, latency_ms=0,
-                                    status="refused_budget", error=refusal, decision=None)
-            return CallOutcome("refused_budget", "", None, seq)
+            started = self._timer()
+            result: ProviderResult | None = None
+            status, error, data, raw = "ok", None, None, None
+            model: str | None = None
+            text: str | None = None
+            try:
+                result = self.provider.complete(
+                    system=template.system, user=user, model=config.model,
+                    max_output_tokens=max_output, timeout_seconds=config.timeout_seconds,
+                    json_schema=json_schema, effort=template.effort)
+            except TimeoutError as exc:
+                status, error = "timeout", f"{type(exc).__name__}: {exc}"
+            except Exception as exc:   # noqa: BLE001 - every provider failure becomes an audit row
+                status, error, raw = "error", f"{type(exc).__name__}: {exc}", getattr(exc, "raw", None)
+            latency_ms = round((self._timer() - started) * 1000)
 
-        started = self._timer()
-        result: ProviderResult | None = None
-        status, error, data = "ok", None, None
-        try:
-            result = self.provider.complete(
-                system=template.system, user=user, model=config.model,
-                max_output_tokens=max_output, timeout_seconds=config.timeout_seconds,
-                json_schema=json_schema, effort=template.effort)
-        except TimeoutError as exc:
-            status, error = "timeout", f"{type(exc).__name__}: {exc}"
-        except Exception as exc:   # noqa: BLE001 - every provider failure becomes an audit row
-            status, error = "error", f"{type(exc).__name__}: {exc}"
-        latency_ms = round((self._timer() - started) * 1000)
-
-        if result is not None:
-            if result.stop == "refusal":
-                status, error = "error", "the model declined to answer (refusal)"
-            elif validate is not None:
+            # From here on nothing may raise on what the provider sent: the call is spent.
+            if result is not None:
+                raw = getattr(result, "raw", None)
                 try:
-                    if result.stop == "length":
-                        raise ValueError("reply was cut off at the output token cap")
-                    data = validate(json.loads(result.text, parse_constant=_reject_constant))
-                except Exception as exc:   # noqa: BLE001 - any validation failure is audited
-                    status, error, data = "invalid_output", f"{type(exc).__name__}: {exc}", None
-            elif not result.text.strip():
-                status, error = "invalid_output", "empty reply"
-            elif result.stop == "length":
-                error = "reply was cut off at the output token cap"
-        input_tokens = result.input_tokens if result else 0
-        output_tokens = result.output_tokens if result else 0
-        cost = (input_tokens * config.input_usd_per_mtok
-                + output_tokens * config.output_usd_per_mtok) / 1_000_000
-        seq = self.audit.append(
-            **record, model_returned=result.model if result else None,
-            response_text=result.text if result else None, response=result.raw if result else None,
-            input_tokens=input_tokens, output_tokens=output_tokens, cost_usd=cost,
-            latency_ms=latency_ms, status=status, error=error, decision=data)
-        text = result.text if result is not None and status == "ok" else ""
-        return CallOutcome(status, text, data, seq)
+                    model = None if result.model is None else str(result.model)
+                    text = storable(result.text)
+                    status, error, data = _judge(result.stop, text, validate)
+                except Exception as exc:   # noqa: BLE001 - an unreadable result is still audited
+                    status, error = "error", f"unreadable provider result: {type(exc).__name__}: {exc}"
+            # No prompt costs zero tokens: without a positive input count the whole report is void.
+            input_tokens, input_known = _charged(getattr(result, "input_tokens", None),
+                                                 estimated_input, 1)
+            output_tokens, output_known = _charged(
+                getattr(result, "output_tokens", None) if input_known else None, max_output, 0)
+            if not output_known:
+                note = "usage not reported, charged the worst case"
+                error = f"{error}; {note}" if error else note
+            cost = (input_tokens * config.input_usd_per_mtok
+                    + output_tokens * config.output_usd_per_mtok) / 1_000_000
+            seq = self.audit.append(
+                **record, model_returned=model, response_text=text, response=_json_safe(raw),
+                input_tokens=input_tokens, output_tokens=output_tokens, cost_usd=cost,
+                latency_ms=latency_ms, status=status, error=error, decision=data)
+        return CallOutcome(status, text if status == "ok" else "", data, seq)
 
     def _budget_refusal(self, now: datetime, estimated_input: int, max_output: int) -> str | None:
         """Refuse when the worst case of this call would pass a daily limit,

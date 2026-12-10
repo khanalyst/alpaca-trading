@@ -4,22 +4,27 @@ Why: the previous system kept only hashes of its model calls, so nothing could
 be replayed or checked.  Here every call attempt is stored in full, and each
 row carries ``row_hash = sha256(prev_hash + canonical_json(all other columns))``
 so an edited, removed or reordered row breaks the chain from that row on.
-SQLite triggers reject UPDATE and DELETE for ordinary clients; the chain
-catches anyone who drops the triggers.  A truncated tail cannot be detected
-from the file alone, which is why the daily digest quotes ``head()``.
+SQLite triggers reject UPDATE, DELETE and any INSERT that is not the next link
+(which also stops ``INSERT OR REPLACE`` from overwriting a row); the chain
+catches anyone who drops the triggers.  A truncated tail cannot be seen from
+the table alone, so the newest ``(seq, row_hash)`` is also kept in a small
+anchor file beside the database and checked by ``verify_chain``, and the daily
+digest quotes ``head()`` as a second anchor outside the analyst directory.
 """
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import sqlite3
-from contextlib import closing
+from contextlib import closing, contextmanager
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Iterator, Mapping, Sequence
 
 from ..models import NEW_YORK, UTC
+from ..store import atomic_write_json
 
 ZERO_HASH = "0" * 64
 STATUSES = ("ok", "error", "timeout", "refused_budget", "invalid_output")
@@ -37,6 +42,17 @@ def canonical_json(value: Any) -> str:
                                allow_nan=False))
 
 
+class HeadMoved(RuntimeError):
+    """Another writer appended to the table after the caller read it."""
+
+
+def removed_log(path: Path | str) -> bool:
+    """True when a chained database is gone while an anchor file beside it
+    remains: the log was removed, which is not the same as never created."""
+    path = Path(path)
+    return not path.exists() and any(path.parent.glob(f"{path.name}.*.head"))
+
+
 def utc_iso(moment: datetime) -> str:
     """Fixed-width UTC timestamp, so text order equals time order."""
     if moment.tzinfo is None:
@@ -49,6 +65,9 @@ class ChainedTable:
 
     ``columns`` maps each data column to its SQLite type.  The table also has
     ``seq INTEGER PRIMARY KEY`` (1, 2, 3, ...), ``prev_hash`` and ``row_hash``.
+    ``anchor_path`` holds the newest ``(seq, row_hash)``.  It is written just
+    before each commit, so it can be one uncommitted row ahead only after a
+    crash in that instant, and the next append corrects it.
     """
 
     def __init__(self, path: Path | str, table: str, columns: Mapping[str, str],
@@ -56,6 +75,7 @@ class ChainedTable:
         self.path = Path(path)
         self.table = table
         self.columns = tuple(columns)
+        self.anchor_path = self.path.with_name(f"{self.path.name}.{table}.head")
         self.path.parent.mkdir(parents=True, exist_ok=True)
         body = ", ".join(f"{name} {kind}" for name, kind in columns.items())
         with closing(self._connect()) as db:
@@ -65,6 +85,12 @@ class ChainedTable:
                 db.execute(f"CREATE TRIGGER IF NOT EXISTS {table}_no_{verb.lower()} "
                            f"BEFORE {verb} ON {table} BEGIN "
                            f"SELECT RAISE(ABORT, '{table} is append-only'); END")
+            # BEFORE INSERT fires ahead of conflict handling, so REPLACE cannot overwrite a row.
+            db.execute(f"CREATE TRIGGER IF NOT EXISTS {table}_next_link_only BEFORE INSERT ON {table} "
+                       f"WHEN NEW.seq IS NOT (SELECT COALESCE(MAX(seq), 0) + 1 FROM {table}) "
+                       f"OR NEW.prev_hash IS NOT COALESCE((SELECT row_hash FROM {table} "
+                       f"ORDER BY seq DESC LIMIT 1), '{ZERO_HASH}') "
+                       f"BEGIN SELECT RAISE(ABORT, '{table} is append-only'); END")
             if index_on:
                 db.execute(f"CREATE INDEX IF NOT EXISTS {table}_{index_on} ON {table} ({index_on})")
 
@@ -82,21 +108,38 @@ class ChainedTable:
         row = db.execute(f"SELECT seq, row_hash FROM {self.table} ORDER BY seq DESC LIMIT 1").fetchone()
         return (row["seq"], row["row_hash"]) if row else (0, ZERO_HASH)
 
-    def append(self, values: Mapping[str, Any]) -> int:
+    def anchor(self) -> tuple[int, str] | None:
+        """The ``(seq, row_hash)`` high-water mark kept beside the database,
+        or None before the first append."""
+        try:
+            mark = json.loads(self.anchor_path.read_text(encoding="utf-8"))
+            return int(mark["seq"]), str(mark["row_hash"])
+        except FileNotFoundError:
+            return None
+        except (ValueError, KeyError, TypeError) as exc:
+            raise ValueError(f"{self.anchor_path.name} is unreadable") from exc
+
+    def append(self, values: Mapping[str, Any],
+               expected_head: tuple[int, str] | None = None) -> int:
         """Append one row and return its ``seq``.  Unknown or missing columns
-        are an error: a partly filled audit row is worse than a loud failure."""
+        are an error: a partly filled audit row is worse than a loud failure.
+        With ``expected_head`` the row is added only if the table still ends
+        where the caller read it; otherwise ``HeadMoved`` is raised."""
         if set(values) != set(self.columns):
             raise ValueError(f"{self.table}: expected columns {sorted(self.columns)}")
         with closing(self._connect()) as db:
             db.execute("BEGIN IMMEDIATE")       # serialise writers so seq and prev_hash agree
             try:
                 last_seq, prev_hash = self._head(db)
+                if expected_head is not None and expected_head != (last_seq, prev_hash):
+                    raise HeadMoved(f"{self.table} changed after it was read")
                 seq = last_seq + 1
                 row_hash = self._hash(prev_hash, {"seq": seq, **values})
                 names = ("seq", *self.columns, "prev_hash", "row_hash")
                 marks = ", ".join("?" for _ in names)
                 db.execute(f"INSERT INTO {self.table} ({', '.join(names)}) VALUES ({marks})",
                            (seq, *(values[name] for name in self.columns), prev_hash, row_hash))
+                atomic_write_json(self.anchor_path, {"seq": seq, "row_hash": row_hash})
                 db.execute("COMMIT")
             except BaseException:
                 db.execute("ROLLBACK")
@@ -115,16 +158,22 @@ class ChainedTable:
             return [dict(row) for row in db.execute(sql, tuple(params))]
 
     def verify_chain(self) -> tuple[bool, int | None]:
-        """Recompute every hash.  Returns ``(True, None)`` or ``(False, seq)``
-        for the first row that is edited, out of sequence or follows a gap."""
+        """Recompute every hash and compare the table with its anchor.
+        Returns ``(True, None)`` or ``(False, seq)`` for the first row that is
+        edited, out of sequence, follows a gap, differs from the anchored hash
+        or is missing from the tail."""
         expected_seq, prev_hash = 1, ZERO_HASH
+        anchor_seq, anchor_hash = self.anchor() or (0, ZERO_HASH)
         with closing(self._connect()) as db:      # streamed: the log holds full requests
             for row in db.execute(f"SELECT * FROM {self.table} ORDER BY seq"):
                 data = {name: row[name] for name in ("seq", *self.columns)}
                 if (row["seq"] != expected_seq or row["prev_hash"] != prev_hash
-                        or row["row_hash"] != self._hash(prev_hash, data)):
+                        or row["row_hash"] != self._hash(prev_hash, data)
+                        or (row["seq"] == anchor_seq and row["row_hash"] != anchor_hash)):
                     return False, row["seq"]
                 expected_seq, prev_hash = expected_seq + 1, row["row_hash"]
+        if anchor_seq >= expected_seq:
+            return False, expected_seq            # rows up to the anchored one are gone
         return True, None
 
 
@@ -176,6 +225,15 @@ class AuditLog:
 
     def head(self) -> tuple[int, str]:
         return self._table.head()
+
+    @contextmanager
+    def exclusive(self) -> Iterator[None]:
+        """Hold the log for one caller, across threads and processes, so that
+        a budget check and the row it leads to cannot interleave with another
+        caller's.  The lock is a file beside the database."""
+        with open(self.path.with_name(f"{self.path.name}.lock"), "a") as handle:
+            fcntl.flock(handle, fcntl.LOCK_EX)    # released when the file is closed
+            yield
 
     def usage(self, day: date) -> tuple[int, float]:
         """Tokens and cost of all calls made on a New York calendar day (the

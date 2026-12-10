@@ -91,20 +91,91 @@ def test_lord_accounting_matches_the_reference_sequence(tmp_path):
     assert _registry(tmp_path).summary() == summary
 
 
-def test_withdrawal_frees_the_level_but_is_counted(tmp_path):
+def test_withdrawal_after_registration_spends_the_level(tmp_path):
+    """Registering hands out the level.  Backing out afterwards (perhaps after
+    a look at the data) counts as a test that found nothing; otherwise the
+    same level could be drawn again and again."""
     registry = _registry(tmp_path)
+    reference = LordPlusPlus(0.05)
     first, second = registry.add_manual(SPEC, "human"), registry.add_manual(_spec("B"), "human")
     third = registry.add_manual(_spec("C"), "human")
-    registry.withdraw(third, "duplicate")
-    level = registry.register(first)
+    registry.withdraw(third, "duplicate")                # before registration: free
+    assert registry.register(first) == pytest.approx(reference.next_level())
     registry.withdraw(first, "data unavailable")
+    reference.record(1.0)
     assert registry.get(first)["withdrawn_from"] == "registered"
     with pytest.raises(HypothesisError):
         registry.record_result(first, 0.01, 0.1, 50)
-    assert registry.register(second) == level                        # no test was spent
-    row = registry.summary()["by_origin"]["human"]
+    level = registry.register(second)
+    assert level == pytest.approx(reference.next_level()) and level < LordPlusPlus(0.05).next_level()
+    assert registry.get(second)["test_index"] == 2
+    summary = registry.summary()
+    row = summary["by_origin"]["human"]
     assert (row["proposed"], row["withdrawn"], row["withdrawn_after_registration"],
-            row["awaiting_result"], row["tests_used"], row["discovery_rate"]) == (3, 2, 1, 1, 0, None)
+            row["awaiting_result"], row["tests_used"], row["discoveries"],
+            row["discovery_rate"]) == (3, 2, 1, 1, 1, 0, 0.0)
+    assert summary["tests_used"] == 1
+    assert registry.record_result(second, 0.9, 0.0, 80) is reference.record(0.9)
+    assert registry.summary()["next_level"] == pytest.approx(reference.next_level())
+
+
+def test_a_step_checked_against_a_stale_registry_is_refused(tmp_path):
+    """Two commands that both pass the state check must not both be stored:
+    the second writer is told to run again.  The clock is the interleaving
+    point (it is read between the check and the append)."""
+    path = tmp_path / "hypotheses.sqlite3"
+    other = HypothesisRegistry(path, FakeClock())
+    hypothesis_id = other.add_manual(SPEC, "human")
+    other.register(hypothesis_id)
+    clock = FakeClock()
+
+    def interleaved():
+        if other.get(hypothesis_id)["state"] == "registered":
+            assert other.record_result(hypothesis_id, 0.0001, 0.4, 300) is True
+        return clock()
+    racing = HypothesisRegistry(path, interleaved)
+    with pytest.raises(HypothesisError, match="run it again"):
+        racing.record_result(hypothesis_id, 0.9, 0.0, 300)
+    assert racing.get(hypothesis_id)["result"]["p_value"] == 0.0001       # one result, the first
+    assert racing.summary()["tests_used"] == 1
+
+    def adding():
+        if len(other.entries()) == 1:
+            assert other.add_manual(_spec("Theirs"), "human") == "H0002"
+        return clock()
+    racing = HypothesisRegistry(path, adding)
+    with pytest.raises(HypothesisError, match="run it again"):
+        racing.add_manual(_spec("Mine"), "human")                         # would also have been H0002
+    assert racing.add_manual(_spec("Mine"), "human") == "H0003"
+    assert [item["spec"]["title"] for item in racing.entries()][1:] == ["Theirs", "Mine"]
+    assert racing.verify_chain() == (True, None)
+
+
+def test_a_second_result_written_around_the_registry_is_corruption(tmp_path):
+    registry = _registry(tmp_path)
+    hypothesis_id = registry.add_manual(SPEC, "human")
+    registry.register(hypothesis_id)
+    registry.record_result(hypothesis_id, 0.9, 0.0, 100)
+    payload = dict(registry.get(hypothesis_id)["result"], p_value=0.0001, reject=True)
+    registry._table.append({"ts": "2026-12-11T00:00:00.000000+00:00", "hypothesis_id": hypothesis_id,
+                            "event": "tested", "payload_json": json.dumps(payload)})
+    assert registry.verify_chain() == (True, None)       # a well-formed link, a forbidden step
+    with pytest.raises(HypothesisError, match="corrupt: row 4"):
+        registry.summary()
+
+
+def test_deleting_the_last_result_does_not_reopen_the_test(tmp_path):
+    registry = _registry(tmp_path)
+    hypothesis_id = registry.add_manual(SPEC, "human")
+    registry.register(hypothesis_id)
+    assert registry.record_result(hypothesis_id, 0.9, 0.0, 100) is False
+    with closing(sqlite3.connect(tmp_path / "hypotheses.sqlite3")) as db:
+        db.execute("DROP TRIGGER hypothesis_events_no_delete")
+        db.execute("DELETE FROM hypothesis_events WHERE seq = 3")
+        db.commit()
+    assert registry.verify_chain() == (False, 3)         # the anchor remembers the third event
+    with pytest.raises(HypothesisError, match="hash chain is broken at row 3"):
+        registry.record_result(hypothesis_id, 0.0001, 0.4, 100)
 
 
 def test_llm_proposals_are_validated_stored_and_linked_to_the_audit_row(tmp_path):

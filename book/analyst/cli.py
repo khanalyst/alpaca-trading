@@ -13,6 +13,7 @@ import argparse
 import json
 import logging
 import os
+import sqlite3
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -21,7 +22,7 @@ from typing import Any, Mapping, Sequence
 from ..alerts import build_notifier
 from ..config import Config, load_config
 from ..models import NEW_YORK, UTC
-from .audit import AuditLog
+from .audit import AuditLog, removed_log
 from .event_risk import event_risk_study
 from .service import (JOBS, AnalystPaths, build_gateway, process_date, refuse_broker_credentials,
                       serve)
@@ -79,6 +80,10 @@ def _hypotheses(args: argparse.Namespace, config: Config, paths: AnalystPaths,
                 env: Mapping[str, str]) -> int:
     from .hypotheses import HypothesisRegistry   # loads the statistics module; not needed by serve
 
+    reading = args.action in ("list", "show", "summary")
+    if reading and not paths.hypotheses_db.exists():     # reading never creates the registry
+        print(f"hypothesis registry: not created yet ({paths.hypotheses_db})")
+        return 0
     registry = HypothesisRegistry(paths.hypotheses_db, _now)
     if args.action == "propose":
         if not (config.llm.enabled and config.llm.hypothesis_proposals):
@@ -108,6 +113,9 @@ def _hypotheses(args: argparse.Namespace, config: Config, paths: AnalystPaths,
     else:
         reject = registry.record_result(args.id, args.p_value, args.effect, args.n, args.note)
         print(f"{args.id}: {'discovery' if reject else 'no discovery'} at its assigned level")
+    if not reading:     # an anchor the operator can keep outside the analyst directory
+        seq, row_hash = registry.head()
+        print(f"registry head: row {seq}, hash {row_hash}")
     return 0
 
 
@@ -118,12 +126,21 @@ def _verify(paths: AnalystPaths) -> int:
     checks = [("audit log", paths.audit_db, AuditLog),
               ("hypothesis registry", paths.hypotheses_db, lambda path: HypothesisRegistry(path, _now))]
     for label, path, open_chain in checks:
+        if removed_log(path):
+            print(f"{label}: BROKEN, the database is missing although its anchor file is still there")
+            broken = True
+            continue
         if not path.exists():
             print(f"{label}: not created yet ({path})")
             continue
-        chain = open_chain(path)
-        ok, bad = chain.verify_chain()
-        seq, row_hash = chain.head()
+        try:
+            chain = open_chain(path)
+            ok, bad = chain.verify_chain()
+            seq, row_hash = chain.head()
+        except (sqlite3.Error, ValueError) as exc:
+            print(f"{label}: BROKEN, cannot be read ({type(exc).__name__}: {exc})")
+            broken = True
+            continue
         print(f"{label}: {'OK' if ok else f'BROKEN at row {bad}'}; {seq} row(s), head {row_hash}")
         broken = broken or not ok
     return 1 if broken else 0
@@ -167,4 +184,8 @@ def main(argv: Sequence[str] | None = None, env: Mapping[str, str] = os.environ)
         return 130
     except (ValueError, RuntimeError, OSError) as exc:   # config, registry and usage errors
         print(f"error: {exc}", file=sys.stderr)
+        return 2
+    except sqlite3.Error as exc:                         # an analyst database that cannot be read
+        print(f"error: database problem ({type(exc).__name__}: {exc}); try verify-audit",
+              file=sys.stderr)
         return 2

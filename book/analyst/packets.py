@@ -1,16 +1,22 @@
 """Reading and validating outbox packets, the analyst's only input.
 
 The trader writes ``decision.json`` and ``close.json`` atomically, so a file
-is never torn; a packet can still be wrong (other schema, missing keys), and a
-wrong packet is rejected whole rather than half-processed.
+is never torn; a packet can still be wrong (other schema, missing keys, numbers
+that are not plain JSON), and a wrong packet is rejected whole rather than
+half-processed.  Text is made storable once, here, so a lone surrogate in a
+broker message or a headline cannot break a prompt, a report or a database
+write further on.
 """
 
 from __future__ import annotations
 
 import json
-from datetime import date
+import math
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any
+
+from .audit import storable
 
 SCHEMA = 1
 _DICTS = {
@@ -46,6 +52,10 @@ def validate_packet(packet: Any, kind: str, session_date: str | None = None) -> 
         raise PacketError(f"session_date {packet['session_date']!r} is not a date") from exc
     if session_date is not None and packet["session_date"] != session_date:
         raise PacketError(f"session_date {packet['session_date']} does not match {session_date}")
+    try:
+        datetime.fromisoformat(packet["generated_at"])
+    except ValueError as exc:
+        raise PacketError("generated_at is not an ISO timestamp") from exc
     for key in _DICTS[kind]:
         if not isinstance(packet.get(key), dict):
             raise PacketError(f"{key} is missing or not an object")
@@ -63,10 +73,30 @@ def validate_packet(packet: Any, kind: str, session_date: str | None = None) -> 
     return packet
 
 
+def _finite(token: str) -> float:
+    """Packets carry plain JSON numbers: NaN, Infinity and overflowing
+    literals are refused (they could not be stored in an audit row either)."""
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError(f"non-finite number {token}")
+    return value
+
+
+def _storable_tree(value: Any) -> Any:
+    if isinstance(value, str):
+        return storable(value)
+    if isinstance(value, list):
+        return [_storable_tree(item) for item in value]
+    if isinstance(value, dict):
+        return {storable(key): _storable_tree(item) for key, item in value.items()}
+    return value
+
+
 def load_packet(path: Path | str, kind: str, session_date: str | None = None) -> dict[str, Any]:
     """Read and validate one packet file."""
     try:
-        packet = json.loads(Path(path).read_text(encoding="utf-8"))
+        packet = _storable_tree(json.loads(Path(path).read_text(encoding="utf-8"),
+                                           parse_float=_finite, parse_constant=_finite))
     except (OSError, ValueError) as exc:
         raise PacketError(f"{path}: cannot read ({exc})") from exc
     try:
