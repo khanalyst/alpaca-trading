@@ -1,131 +1,145 @@
-{
-  "mode": "paper",
-  "broker": {
-    "paper": true,
-    "allow_live": false,
-    "provider": "alpaca",
-    "data_feed": "iex",
-    "options_feed": "indicative"
-  },
-  "session": {
-    "timezone": "America/New_York",
-    "entries_regular_session_only": true,
-    "allow_exits_outside_session": true,
-    "require_exact_calendar": true,
-    "force_flat_minutes_before_close": 10,
-    "reject_new_entries_minutes_before_close": 5
-  },
-  "universe": {
-    "symbols": ["SPY", "QQQ", "IWM", "DIA", "XLF", "XLK", "XLE", "XLV", "XLI", "XLP", "XLY", "XLU", "XLB", "XLRE", "VTI", "VO", "VB", "EFA", "EEM", "TLT", "HYG", "GLD", "SLV", "SMH"],
-    "asset_classes": ["us_equity"],
-    "min_price": 1.0,
-    "max_symbols": 50,
-    "denylist": []
-  },
-  "strategy": {
-    "id": "rule",
-    "version": "v1",
-    "variant_id": "auto",
-    "selection_mode": "specific",
-    "execution_mode": "shares",
-    "range_minutes": 15,
-    "breakout_buffer_bps": 5,
-    "min_relative_volume": 1.0,
-    "target_r": 2.0,
-    "max_entry_extension_r": 1.0,
-    "min_ibr_width_atr": 0.25,
-    "max_ibr_width_atr": 3.0,
-    "stale_minutes": 0.5,
-    "latest_entry_time": "15:00",
-    "force_flat_minutes_before_close": 10
-  },
-  "risk": {
-    "risk_per_trade_pct": 0.5,
-    "daily_loss_limit_pct": 2.0,
-    "max_open_risk_pct": 2.0,
-    "max_concurrent_positions": 3,
-    "max_position_notional_pct": 25.0,
-    "max_gross_exposure_pct": 50.0,
-    "options_min_dte": 7,
-    "options_max_dte": 60,
-    "options_max_spread_pct": 10.0,
-    "stressed_cost_scenario_bps": 9.0,
-    "max_stressed_cost_to_risk_ratio": 0.30,
-    "stressed_cost_calibration_enabled": false,
-    "stressed_cost_calibration_path": ""
-  },
-  "execution": {
-    "order_type": "market",
-    "time_in_force": "day",
-    "client_order_id_prefix": "edge",
-    "max_slippage_bps": 50,
-    "max_market_data_age_seconds": 30,
-    "max_spread_bps": 100,
-    "strict_market_data": true
-  },
-  "costs": {
-    "spread_bps": 4.0,
-    "slippage_bps": 6.0,
-    "fee_bps": 0.5,
-    "option_fee_per_contract_side": 0.65,
-    "provenance": "shipped_conservative_v1_plus_25bps_stress",
-    "measured_quote": {
-      "schema": "measured-quote-cost.v1",
-      "enabled": false,
-      "percentile": "p75",
-      "depth_percentile": "p25",
-      "min_quotes_per_cell": 500,
-      "max_impact_half_spreads": 4.0,
-      "coverage_policy": "strict",
-      "feed": "iex",
-      "provider": "alpaca"
-    }
-  },
-  "llm": {
-    "enabled": false,
-    "provider": "openai",
-    "model": "",
-    "temperature": 0.2,
-    "max_tokens": 2000,
-    "timeout_seconds": 10
-  },
-  "research": {
-    "enabled": true,
-    "require_validated_variant": true,
-    "backtest_bar_fallback": true,
-    "champion_min_confidence": 0.95,
-    "trial": {
-      "enabled": true,
-      "min_sessions": 20,
-      "min_trades": 20,
-      "min_mean_r": 0.0,
-      "min_total_r": 0.0
-    },
-    "paper_trial": {
-      "enabled": false,
-      "trial_id": "",
-      "variant_id": "",
-      "accepted_session_report_root": "/app/shadow/session-acceptance",
-      "max_review_sessions": 60
-    },
-    "strategy_llm": {
-      "enabled": true,
-      "provider": "openai",
-      "model": "gpt-5.6-terra",
-      "deployment": "gpt-5.6-terra",
-      "max_attempts": 2,
-      "timeout_seconds": 30,
-      "max_response_bytes": 16384,
-      "max_total_calls": 64,
-      "near_duplicate_distance": 0.001
-    },
-    "proof": {
-      "directory": "research/results/edges",
-      "webhook_url": "",
-      "webhook_timeout_seconds": 10
-    }
-  },
-  "cycle": {
-    "interval_seconds": 60
-  }
-}
+# Daily book runner configuration. Paper trading only.
+# Secrets never go in this file: see deploy/*.env.example.
+mode: paper
+
+universe:
+  index_etfs: [SPY, QQQ, IWM, DIA]
+  sector_etfs:
+    XLF: Financials
+    XLK: Information Technology
+    XLE: Energy
+    XLV: Health Care
+    XLI: Industrials
+    XLP: Consumer Staples
+    XLY: Consumer Discretionary
+    XLU: Utilities
+    XLB: Materials
+  stocks_file: universe/stocks.csv
+  filters:
+    min_price: 10.0
+    min_dollar_volume_20d: 100000000
+    min_history_bars: 260
+
+# Each sleeve is one rule applied to one or more instrument groups.
+# status: core | probationary | disabled. size_multiplier scales the group's position size.
+# Evidence lines quote the 2016 to 2026 daily back-test (net of cost, close fills, t-statistics
+# clustered by week). "Excess" is the return over holding SPY for the same days. No sleeve
+# shows a significant excess: the long sleeves earn well-timed market exposure, not alpha.
+sleeves:
+  # Index ETFs +36 bps a trade (n 364, t 2.9), sector ETFs +29 bps (n 790, t 2.7); excess about -2 bps.
+  - name: etf_dip_buy
+    kind: dip_buy
+    side: long
+    groups: [index_etf, sector_etf]
+    status: core
+    priority: 10
+    params: {rsi_period: 2, rsi_below: 10, trend_sma: 200, exit_sma: 5, max_hold_days: 10}
+
+  # +13 bps a trade (n 2,023, t 2.4) with a fill at the close; only +3 bps at the next open.
+  # Rejected on sector ETFs and stocks (excess -4.5 bps, t -3).
+  - name: index_weak_close
+    kind: weak_close
+    side: long
+    groups: [index_etf]
+    status: core
+    priority: 20
+    params: {ibs_below: 0.2, max_hold_days: 1}
+
+  # The only short rule that did not lose: +35 bps a trade, but n 97 and t 0.8. Unproven.
+  - name: index_rally_fade
+    kind: rally_fade
+    side: short
+    groups: [index_etf]
+    status: probationary
+    size_multiplier: 0.25
+    priority: 30
+    params: {rsi_period: 2, rsi_above: 90, trend_sma: 200, exit_sma: 5, max_hold_days: 10}
+
+  # +23 bps a trade on a 2016-vintage stock list (n 6,840, t 2.8) but -7 bps against SPY.
+  # Market exposure without stock selection; quarter size (1% of equity per name).
+  - name: stock_dip_buy
+    kind: dip_buy
+    side: long
+    groups: [stock]
+    status: probationary
+    size_multiplier: 0.25
+    priority: 40
+    params: {rsi_period: 2, rsi_below: 10, trend_sma: 200, exit_sma: 5, max_hold_days: 10}
+
+  # Single-stock shorts are built and switched off: every price rule tested lost money.
+  # Rally fade -25 bps a trade (n 3,883, t -2.0); weekly reversal short leg -33 bps (t -4.7).
+  - name: stock_rally_fade
+    kind: rally_fade
+    side: short
+    groups: [stock]
+    status: disabled
+    size_multiplier: 0.25
+    priority: 50
+    event_gap_filter: true
+    params: {rsi_period: 2, rsi_above: 90, trend_sma: 200, exit_sma: 5, max_hold_days: 10}
+  - name: stock_xs_reversal
+    kind: xs_reversal
+    side: long
+    groups: [stock]
+    status: disabled
+    size_multiplier: 0.25
+    priority: 60
+    params: {lookback_days: 5, names_per_side: 10, sector_neutral: 1}
+
+portfolio:
+  sizes: {index_etf: 0.10, sector_etf: 0.10, stock_long: 0.04, stock_short: 0.03}
+  caps:
+    index_etf_gross: 0.30
+    sector_etf_gross: 0.40
+    per_stock_sector_gross: 0.15
+    per_symbol_gross: 0.10
+    long_gross: 0.60
+    short_gross: 0.30
+    gross: 0.80
+    max_positions: 40
+  min_order_notional: 200
+
+risk:
+  daily_loss_stop_pct: 0.02
+  drawdown_pause_pct: 0.10
+  # Exit a stock lot once it is 15% against its entry (costs 0.6 bps a trade in testing and
+  # cuts the worst loss from -33% to -20%). Off for ETFs, where a 5% exit removed a third of the edge.
+  catastrophe_exit: {index_etf: null, sector_etf: null, stock_long: 0.15, stock_short: 0.15}
+  require_easy_to_borrow: true
+
+execution:
+  style: moc
+  decision_minutes_before_close: 16
+  moc_cutoff_minutes_before_close: 11
+  limit_minutes_before_close: 5
+  limit_offset_bps: 5
+  reconcile_minutes_after_close: 20
+  max_spread_bps: 30
+  max_orders_per_run: 60
+
+data:
+  feed: iex
+  history_feed: sip
+  history_bars: 300
+  delayed_minutes: 16
+  max_quote_age_seconds: 120
+
+costs: {index_etf: 2.0, sector_etf: 2.0, stock: 3.0}
+
+schedule:
+  monitor_interval_seconds: 300
+  heartbeat_stale_seconds: 900
+
+evaluation:
+  benchmark: SPY
+  horizons_months: [6, 12]
+  alpha_spend: [0.01, 0.04]
+  fidelity_review_sessions: 20
+
+llm:
+  enabled: false
+  provider: anthropic
+  model: claude-opus-5-5
+
+paths:
+  runtime_dir: runtime

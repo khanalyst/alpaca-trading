@@ -1,0 +1,492 @@
+"""Execution: from a ``BookPlan`` to broker orders, and from fills to lots.
+
+Three rules shape everything here.
+
+* Write first, then send.  Every order is journalled as an intent before it
+  is submitted, under a deterministic client order id, so a crash or a retry
+  can never send it twice: the next attempt finds the intent and asks the
+  broker what became of it.
+* A market-on-close order is only ever built inside the window in which
+  Alpaca routes it to today's close (session open up to the cutoff before the
+  calendar close).  Outside it, or once the account has refused one this
+  session, the order is a marketable limit day order instead.
+* Lots change in exactly one place, ``settle``, and each order's lot changes
+  commit in the same transaction as its settled marker.  Settling twice
+  therefore changes nothing.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta
+from typing import Collection, Mapping, Sequence
+
+from .alpaca import OWN_ORDER_PREFIX, BrokerError, BrokerRejected
+from .config import ExecutionConfig
+from .interfaces import Broker, Notifier
+from .models import (Action, BookPlan, BrokerOrder, Decision, FillAllocation, Lot, OrderIntent,
+                     OrderRequest, Quote, SessionDay, Side)
+from .portfolio import allocate_cross, allocate_fill
+from .store import INTENT_STATUS, Store, StoreError
+
+CLOSE_KIND, CAT_KIND, FLAT_KIND, SMOKE_KIND = "close", "cat", "flat", "smoke"
+INTRADAY_KINDS = (CAT_KIND, FLAT_KIND)       # market day orders, settled as soon as they fill
+MOC_UNSUPPORTED_KEY = "moc_unsupported"
+_MAX_RETRY = 3                                # intraday exits: at most this many re-sends a session
+
+
+class ExecutionError(RuntimeError):
+    """An order was asked for at a moment when none may be sent."""
+
+
+def client_order_id(session_date: date, kind: str, symbol: str, side: str, retry: int = 0) -> str:
+    """``bk-<YYYYMMDD>-<kind>-<SYMBOL>-<b|s>``, plus ``-r<n>`` for a re-send.
+    A dot in a share-class symbol (BRK.B) becomes an underscore, because the
+    characters Alpaca accepts in a client order id are not documented."""
+    base = f"{OWN_ORDER_PREFIX}{session_date:%Y%m%d}-{kind}-{symbol.replace('.', '_')}-{side[0]}"
+    return f"{base}-r{retry}" if retry else base
+
+
+def order_kind(order_id: str) -> str:
+    """The kind segment of one of the book's own order ids ("" for a foreign id)."""
+    parts = order_id.split("-")
+    return parts[2] if order_id.startswith(OWN_ORDER_PREFIX) and len(parts) >= 5 else ""
+
+
+def in_cls_window(now: datetime, session: SessionDay, config: ExecutionConfig) -> bool:
+    """True while a market-on-close order sent now reaches today's close.
+    Alpaca rejects cls orders from the cutoff until 19:00 and queues later
+    ones for the next day's close, so nothing outside this window is safe."""
+    cutoff = session.close - timedelta(minutes=config.moc_cutoff_minutes_before_close)
+    return session.open <= now < cutoff
+
+
+def moc_unsupported(store: Store, session_date: date) -> bool:
+    """True once the account has refused a market-on-close order this session."""
+    flag = store.get_state(MOC_UNSUPPORTED_KEY) or {}
+    return flag.get("session") == session_date.isoformat()
+
+
+def flag_moc_unsupported(store: Store, session_date: date, reason: str,
+                         notifier: Notifier) -> None:
+    """Remember the refusal for the rest of the session and alert once."""
+    if moc_unsupported(store, session_date):
+        return
+    store.set_state(MOC_UNSUPPORTED_KEY, {"session": session_date.isoformat(), "reason": reason})
+    message = (f"The account refused a market-on-close order ({reason}). Marketable limit day "
+               "orders are used for the rest of this session.")
+    store.log_event("warning", "moc_unsupported", message)
+    notifier.send("warning", "Market-on-close order refused", message,
+                  key=f"moc-unsupported-{session_date}")
+
+
+def marketable_limit(side: str, quote: Quote | None, ref_price: float,
+                     offset_bps: float) -> float:
+    """Limit price that crosses the quote by ``offset_bps``, in whole cents.
+
+    Rounding goes in the passive direction (down for a buy, up for a sell)
+    unless that would stop the order crossing, in which case it goes to the
+    first cent that does.  Without a usable two-sided quote the reference
+    price stands in, with twice the offset.
+    """
+    usable = quote is not None and quote.bid > 0 and quote.ask >= quote.bid
+    offset = offset_bps / 1e4 * (1 if usable else 2)
+    if side == "buy":
+        touch = quote.ask if usable else ref_price
+        cents = math.floor(touch * (1 + offset) * 100 + 1e-9)
+        if cents < touch * 100 - 1e-9:
+            cents = math.ceil(touch * 100 - 1e-9)
+    else:
+        touch = quote.bid if usable else ref_price
+        cents = math.ceil(touch * (1 - offset) * 100 - 1e-9)
+        if cents > touch * 100 + 1e-9:
+            cents = math.floor(touch * 100 + 1e-9)
+    return max(cents, 1) / 100
+
+
+# --------------------------------------------------------------------------
+# Submission
+# --------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class SubmitResult:
+    order_ids: dict[str, str]                   # symbol -> id of the order that stands for it
+    accepted: tuple[str, ...]                   # client ids the broker holds
+    rejected: tuple[tuple[str, str], ...]       # (client id, reason)
+    unknown: tuple[str, ...]                    # journalled; the broker's answer is not known
+    not_sent: tuple[str, ...]                   # symbols cut off by max_orders_per_run
+    moc_fallback: bool                          # a cls order was replaced by a limit order
+
+
+def _request_from_row(row: Mapping) -> OrderRequest:
+    return OrderRequest(row["client_order_id"], row["symbol"], row["side"], int(row["qty"]),
+                        row["type"], row["time_in_force"], row["limit_price"])
+
+
+class _Desk:
+    """One submission pass: the collaborators plus the tallies of what happened."""
+
+    def __init__(self, *, broker: Broker, store: Store, run_id: str, session: SessionDay,
+                 now: datetime, quotes: Mapping[str, Quote], config: ExecutionConfig,
+                 notifier: Notifier) -> None:
+        self.broker, self.store, self.run_id, self.session = broker, store, run_id, session
+        self.now, self.quotes, self.config, self.notifier = now, quotes, config, notifier
+        self.day = session.session_date
+        self.rows = {row["client_order_id"]: row for row in store.orders(self.day)}
+        self.count = sum(1 for key in self.rows if order_kind(key) == CLOSE_KIND)
+        self.order_ids: dict[str, str] = {}
+        self.accepted: list[str] = []
+        self.rejected: list[tuple[str, str]] = []
+        self.unknown: list[str] = []
+        self.not_sent: list[str] = []
+        self.moc_fallback = False
+
+    def use_cls(self) -> bool:
+        return (self.config.style == "moc" and in_cls_window(self.now, self.session, self.config)
+                and not moc_unsupported(self.store, self.day))
+
+    def build(self, intent: OrderIntent, order_id: str, cls: bool) -> OrderRequest:
+        if cls:
+            return OrderRequest(order_id, intent.symbol, intent.side, intent.qty, "market", "cls")
+        price = marketable_limit(intent.side, self.quotes.get(intent.symbol), intent.ref_price,
+                                 self.config.limit_offset_bps)
+        return OrderRequest(order_id, intent.symbol, intent.side, intent.qty, "limit", "day", price)
+
+    def journal(self, intent: OrderIntent, request: OrderRequest) -> None:
+        self.store.record_order_intent(self.run_id, self.day, request, ref_price=intent.ref_price,
+                                       quote=self.quotes.get(intent.symbol), parts=intent.parts)
+        self.count += 1
+
+    def place(self, intent: OrderIntent) -> None:
+        """Send the order of one symbol, or pick up where an earlier attempt
+        of this run left it."""
+        base = client_order_id(self.day, CLOSE_KIND, intent.symbol, intent.side)
+        row = self.rows.get(client_order_id(self.day, CLOSE_KIND, intent.symbol, intent.side, 1),
+                            self.rows.get(base))
+        if row is None:
+            if self.count >= self.config.max_orders_per_run:
+                self.not_sent.append(intent.symbol)
+                return
+            request = self.build(intent, base, self.use_cls())
+            self.journal(intent, request)
+        else:
+            request = _request_from_row(row)
+            self.order_ids[intent.symbol] = request.client_order_id
+            if row["status"] != INTENT_STATUS:          # the broker answered on an earlier attempt
+                self.note(request.client_order_id, row["status"], row["reject_reason"])
+                return
+            known = self.broker.get_order(request.client_order_id)
+            if known is not None:                       # sent before the crash; never re-send
+                self.store.update_order(known)
+                self.note(known.client_order_id, known.status, known.reject_reason)
+                return
+            if request.time_in_force == "cls" and not self.use_cls():
+                request = self.fall_back(intent, request, "canceled",
+                                         "never sent: the cls window closed before submission")
+        self.send(intent, request)
+
+    def send(self, intent: OrderIntent, request: OrderRequest) -> None:
+        self.order_ids[intent.symbol] = request.client_order_id
+        try:
+            order = self.broker.submit(request)
+        except BrokerRejected as exc:
+            if request.time_in_force == "cls":
+                flag_moc_unsupported(self.store, self.day, exc.reason, self.notifier)
+                self.note(request.client_order_id, "rejected", exc.reason)
+                self.send(intent, self.fall_back(intent, request, "rejected", exc.reason))
+                return
+            self.store.mark_order(request.client_order_id, "rejected", reject_reason=exc.reason)
+            self.note(request.client_order_id, "rejected", exc.reason)
+            return
+        except BrokerError as exc:                      # outcome unknown: the intent stays open
+            self.unknown.append(request.client_order_id)
+            self.store.log_event("warning", "order_unknown",
+                                 f"{request.client_order_id}: no answer from the broker ({exc}); "
+                                 "the intent stays open and is resolved by its id later")
+            return
+        self.store.update_order(order)
+        self.note(order.client_order_id, order.status, order.reject_reason)
+
+    def fall_back(self, intent: OrderIntent, request: OrderRequest, status: str,
+                  reason: str) -> OrderRequest:
+        """Retire a cls order that cannot stand and journal the limit order
+        that replaces it (id suffix ``-r1``).  The retired order is marked
+        settled at once: its decisions are booked through the replacement."""
+        retry = self.build(intent, client_order_id(self.day, CLOSE_KIND, intent.symbol,
+                                                   intent.side, 1), cls=False)
+        with self.store.transaction():
+            self.store.mark_order(request.client_order_id, status, reject_reason=reason)
+            self.store.mark_settled(request.client_order_id)
+            self.journal(intent, retry)
+        self.moc_fallback = True
+        return retry
+
+    def note(self, order_id: str, status: str, reason: str) -> None:
+        if status == "rejected":
+            self.rejected.append((order_id, reason))
+            self.store.log_event("warning", "order_rejected", f"{order_id} rejected: {reason}")
+        else:
+            self.accepted.append(order_id)
+
+
+def submit_plan(plan: BookPlan, *, broker: Broker, store: Store, run_id: str,
+                session: SessionDay, now: datetime, quotes: Mapping[str, Quote],
+                execution_config: ExecutionConfig, notifier: Notifier) -> SubmitResult:
+    """Journal and send the plan's orders, exits before entries.
+
+    A rejection never stops the other orders; all rejections of the run go
+    into one alert.  ``max_orders_per_run`` is a hard stop.  Calling this
+    again for the same run is safe: orders the broker already holds are
+    fetched by their id, never sent again.
+    """
+    if not session.open <= now < session.close:
+        raise ExecutionError("orders are only sent while the session is open")
+    desk = _Desk(broker=broker, store=store, run_id=run_id, session=session, now=now,
+                 quotes=quotes, config=execution_config, notifier=notifier)
+    exits_first = sorted(plan.orders, key=lambda order: (
+        not any(part.action is Action.EXIT for part in order.parts), order.symbol))
+    for intent in exits_first:
+        desk.place(intent)
+    if desk.not_sent:
+        message = (f"{len(desk.not_sent)} order(s) were not sent because the run reached "
+                   f"max_orders_per_run = {execution_config.max_orders_per_run}: "
+                   + ", ".join(desk.not_sent))
+        store.log_event("critical", "order_cap", message)
+        notifier.send("critical", "Order cap reached", message)
+    if desk.rejected or desk.unknown:
+        lines = [f"{order_id}: {reason}" for order_id, reason in desk.rejected]
+        lines += [f"{order_id}: no answer from the broker" for order_id in desk.unknown]
+        notifier.send("warning", f"{len(lines)} order(s) rejected or unanswered", "\n".join(lines))
+    return SubmitResult(desk.order_ids, tuple(desk.accepted), tuple(desk.rejected),
+                        tuple(desk.unknown), tuple(desk.not_sent), desk.moc_fallback)
+
+
+def submit_exits(lots: Sequence[Lot], *, kind: str, reason: str, broker: Broker, store: Store,
+                 run_id: str, session: SessionDay, now: datetime,
+                 prices: Mapping[str, float]) -> list[tuple[str, str, str]]:
+    """Close ``lots`` with market day orders, one per symbol (the catastrophe
+    exit and the operator's flatten).  Returns (client id, status, reject
+    reason) per order.  The fills become lot changes in ``settle``."""
+    if not session.open <= now < session.close:
+        raise ExecutionError("orders are only sent while the session is open")
+    day = session.session_date
+    journalled = {row["client_order_id"] for row in store.orders(day)}
+    by_symbol: dict[str, list[Lot]] = {}
+    for lot in lots:
+        by_symbol.setdefault(lot.symbol, []).append(lot)
+    out: list[tuple[str, str, str]] = []
+    for symbol, group in sorted(by_symbol.items()):
+        side = "sell" if group[0].side is Side.LONG else "buy"
+        ids = [client_order_id(day, kind, symbol, side, retry) for retry in range(_MAX_RETRY + 1)]
+        order_id = next((item for item in ids if item not in journalled), None)
+        if order_id is None:
+            out.append((ids[-1], "not_sent", "retry limit reached for this session"))
+            continue
+        ref = float(prices.get(symbol) or group[0].entry_price)
+        parts = tuple(Decision(lot.sleeve, symbol, Action.EXIT, lot.side, lot.qty, ref, reason,
+                               f"Exit {lot.side.value} {lot.qty} {symbol}: {reason}.",
+                               lot_id=lot.lot_id) for lot in group)
+        request = OrderRequest(order_id, symbol, side, sum(lot.qty for lot in group),
+                               "market", "day")
+        store.record_order_intent(run_id, day, request, ref_price=ref, parts=parts)
+        try:
+            order = broker.submit(request)
+        except BrokerRejected as exc:
+            store.mark_order(order_id, "rejected", reject_reason=exc.reason)
+            out.append((order_id, "rejected", exc.reason))
+            continue
+        except BrokerError as exc:
+            out.append((order_id, "unknown", str(exc)))
+            continue
+        store.update_order(order)
+        out.append((order_id, order.status, order.reject_reason))
+    return out
+
+
+# --------------------------------------------------------------------------
+# Settlement
+# --------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class SettleResult:
+    settled: tuple[str, ...]                    # client ids turned into lots in this pass
+    pending: tuple[str, ...]                    # still working at the broker
+    opened: tuple[Lot, ...]
+    closed: tuple[Lot, ...]
+    unfilled_exits: tuple[tuple[str, str, int], ...]   # (symbol, lot id, shares still held)
+    rejected: tuple[tuple[str, str], ...]       # (client id, reason) found rejected in this pass
+    problems: tuple[str, ...]                   # bookings that could not be made
+
+
+class _Ledger:
+    """Applies allocations to the journal's lots and remembers what changed."""
+
+    def __init__(self, store: Store, session_date: date, benchmark_price: float | None) -> None:
+        self.store, self.day, self.benchmark = store, session_date, benchmark_price
+        self.opened: list[Lot] = []
+        self.closed: list[Lot] = []
+        self.unfilled: list[tuple[str, str, int]] = []
+        self.problems: list[str] = []
+
+    def book(self, parts: Sequence[Decision], allocations: Sequence[FillAllocation],
+             order_id: str | None) -> None:
+        got = {id(item.decision): item for item in allocations}
+        for part in parts:
+            item = got.get(id(part))
+            if part.action is Action.EXIT:
+                done = item.qty if item else 0
+                if done:
+                    self._close(part, done, item.price, order_id)
+                if done < part.qty:
+                    self.unfilled.append((part.symbol, part.lot_id or "", part.qty - done))
+            elif item is not None and item.qty:
+                lot = Lot(Store.new_lot_id(self.day, part.sleeve, part.symbol), part.sleeve,
+                          part.symbol, part.side, item.qty, self.day, item.price,
+                          benchmark_entry_price=self.benchmark)
+                self.store.open_lot(lot, order_id=order_id)
+                self.opened.append(lot)
+
+    def _close(self, part: Decision, qty: int, price: float, order_id: str | None) -> None:
+        try:
+            lot = self.store.get_lot(part.lot_id or "")
+            if lot is None or not lot.is_open:
+                raise StoreError(f"lot {part.lot_id} is not open")
+            self.closed.append(self.store.close_lot(
+                lot.lot_id, min(qty, lot.qty), exit_date=self.day, exit_price=price,
+                exit_reason=part.reason, benchmark_exit_price=self.benchmark, order_id=order_id))
+        except (StoreError, KeyError, ValueError) as exc:
+            self.problems.append(f"{part.symbol}: an exit of {qty} shares filled but could not "
+                                 f"be booked ({exc})")
+
+
+def _decision(row: Mapping) -> Decision:
+    return Decision(row["sleeve"], row["symbol"], Action(row["action"]), Side(row["side"]),
+                    int(row["qty"]), float(row["ref_price"] or 0.0), row["reason"], row["detail"],
+                    float(row["strength"] or 0.0), row["lot_id"], dict(row["signal"] or {}))
+
+
+def settle(session_date: date, *, broker: Broker, store: Store,
+           official_closes: Mapping[str, float], benchmark_symbol: str, now: datetime,
+           only_kinds: Collection[str] | None = None) -> SettleResult:
+    """Turn the session's finished orders into lot changes.
+
+    Orders still working are left for the next pass.  A terminal order is
+    booked from its ``filled_qty`` with ``allocate_fill``; shares crossed
+    between sleeves change hands at the official close, and every lot records
+    the benchmark's close.  Symbols whose decisions net to zero have no order
+    and are booked with ``allocate_cross``.  ``only_kinds`` limits the pass to
+    those order kinds and skips the crosses (the monitor settles intraday
+    exits this way, with current prices standing in for the closes).
+    """
+    ledger = _Ledger(store, session_date, official_closes.get(benchmark_symbol))
+    settled: list[str] = []
+    pending: list[str] = []
+    rejected: list[tuple[str, str]] = []
+    for row in store.orders(session_date):
+        order_id = row["client_order_id"]
+        if row["settled_at"] or (only_kinds is not None and order_kind(order_id) not in only_kinds):
+            continue
+        order = broker.get_order(order_id)
+        if order is not None and order.is_open:
+            store.update_order(order)
+            pending.append(order_id)
+            continue
+        close = official_closes.get(row["symbol"])
+        parts = store.order_parts(order_id)
+        with store.transaction():
+            if order is None:
+                # No trace at the broker.  An open intent never arrived; a row
+                # refused at submission keeps the status it was given then.
+                if row["status"] == INTENT_STATUS:
+                    store.mark_order(order_id, "canceled",
+                                     reject_reason="never reached the broker")
+                filled, price = 0, None
+            else:
+                store.update_order(order, official_close=None if only_kinds else close)
+                filled, price = order.filled_qty, order.filled_avg_price
+                if order.status == "rejected" and row["status"] != "rejected":
+                    rejected.append((order_id, order.reject_reason))
+            intent = OrderIntent(row["symbol"], row["side"], int(row["qty"]),
+                                 float(row["ref_price"] or 0.0), tuple(parts))
+            fill_price = float(price if price else intent.ref_price)
+            ledger.book(parts, allocate_fill(intent, filled, fill_price,
+                                             float(close if close else fill_price)), order_id)
+            store.mark_settled(order_id)
+        settled.append(order_id)
+    if only_kinds is None:
+        _settle_crosses(store, session_date, official_closes, ledger)
+    for problem in ledger.problems:
+        store.log_event("critical", "settle_problem", problem, ts=now)
+    return SettleResult(tuple(settled), tuple(pending), tuple(ledger.opened),
+                        tuple(ledger.closed), tuple(ledger.unfilled), tuple(rejected),
+                        tuple(ledger.problems))
+
+
+def _settle_crosses(store: Store, session_date: date, official_closes: Mapping[str, float],
+                    ledger: _Ledger) -> None:
+    """Book the symbols whose exits and entries net to zero.  They have no
+    order row, so the settled marker is a state key written with the lots."""
+    by_symbol: dict[str, list[Decision]] = {}
+    for row in store.decisions(session_date):
+        if row["action"] != Action.SKIP.value and not row["client_order_id"]:
+            by_symbol.setdefault(row["symbol"], []).append(_decision(row))
+    for symbol, parts in sorted(by_symbol.items()):
+        marker = f"cross_settled/{session_date.isoformat()}/{symbol}"
+        if store.get_state(marker):
+            continue
+        price = official_closes.get(symbol)
+        try:
+            allocations = allocate_cross(parts, float(price or 0.0))
+        except ValueError:
+            continue            # not a cross: the symbol's order was never sent (order cap)
+        if not price:
+            ledger.problems.append(f"{symbol}: no closing price for the internal cross; "
+                                   "it stays unbooked")
+            continue
+        with store.transaction():
+            ledger.book(parts, allocations, None)
+            store.set_state(marker, True)
+
+
+# --------------------------------------------------------------------------
+# Reconciliation
+# --------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class Mismatch:
+    symbol: str
+    journal_qty: int
+    broker_qty: int
+
+
+def reconcile_positions(store: Store, broker: Broker, *, include_unsettled: bool = False,
+                        since: date | None = None) -> list[Mismatch]:
+    """Compare the journal's net position per symbol with the broker's, in
+    both directions and for every symbol either side knows, universe or not.
+
+    With ``include_unsettled`` the shares already filled on orders that
+    ``settle`` has not booked yet (journalled on or after ``since``) count as
+    expected, so a fill waiting for the reconcile run is not reported as a
+    break.
+    """
+    expected = dict(store.net_positions())
+    if include_unsettled:
+        for row in store.orders(since=since):
+            if row["settled_at"]:
+                continue
+            order = broker.get_order(row["client_order_id"])
+            if order is not None and order.filled_qty:
+                sign = 1 if order.side == "buy" else -1
+                expected[order.symbol] = expected.get(order.symbol, 0) + sign * order.filled_qty
+    held = {symbol: item.qty for symbol, item in broker.positions().items()}
+    return [Mismatch(symbol, expected.get(symbol, 0), held.get(symbol, 0))
+            for symbol in sorted(set(expected) | set(held))
+            if expected.get(symbol, 0) != held.get(symbol, 0)]
+
+
+def foreign_orders(broker: Broker) -> list[BrokerOrder]:
+    """Working orders that are not the book's.  They are never cancelled or
+    changed; the runner keeps out of their symbols and alerts."""
+    return [order for order in broker.open_orders()
+            if not order.client_order_id.startswith(OWN_ORDER_PREFIX)]
