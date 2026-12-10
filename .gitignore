@@ -1,30 +1,15 @@
+# Secrets live on the host only.
 .env
-# Separate research provider dotenv. Compose requires a readable path
-# here, so the file is easy to create in the workspace by accident.
-research-llm.env
+deploy/*.env
+deploy/*.key
+
+# Runtime state: journal, heartbeat, outbox, analyst reports, data cache.
 runtime/
 
-# Agent tooling scratch: throwaway git worktrees, not project content.
-.claude/worktrees/
 __pycache__/
 *.pyc
+.pytest_cache/
 .DS_Store
 .venv/
 venv/
-
-# Generated research caches: binary, large, and rebuildable from the journal.
-research/cache/
-research/results/edges/
-# The discovery narrative is a view over the ledgers, rewritten every cycle.
-research/results/factory/
-
-# Imported VM databases/results are audit fixtures only; production and test
-# code must use explicit temporary stores or configured runtime paths.
-vm-import/
-
-# Generated local research, audit artifacts, and workspace scratch.
-/outputs/
-/.codex-work/
-
-# Private off-host research-reset backup, account journal, and recovery receipts.
-/outputs/research-reset-2026-09-16/
+.claude/worktrees/

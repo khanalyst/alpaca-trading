@@ -1,12 +1,18 @@
-name: alpaca-agent-trading
+name: paper-book
+
+# Three services, three trust zones:
+#   trader    broker keys, no LLM key. Writes the journal and the outbox.
+#   watchdog  no broker or LLM keys. Reads the heartbeat, sends alerts.
+#   analyst   LLM key, no broker keys. Reads the outbox read-only. Optional
+#             (profile "analyst"); it cannot place, change or block an order.
 
 x-app: &app
-  image: alpaca-agent-trading:${ALPACA_AGENT_IMAGE_TAG:-local}
+  image: paper-book:${BOOK_IMAGE_TAG:-local}
   build:
     context: .
     args:
-      PYTHON_IMAGE: ${ALPACA_PYTHON_IMAGE:-python:3.13.5-slim-bookworm}
-      ALPACA_DEPLOYMENT_COMMIT: ${ALPACA_DEPLOYMENT_COMMIT:-unknown}
+      PYTHON_IMAGE: ${BOOK_PYTHON_IMAGE:-python:3.13.5-slim-bookworm}
+      BOOK_BUILD_COMMIT: ${BOOK_BUILD_COMMIT:-unknown}
   user: "10001:10001"
   working_dir: /app
   read_only: true
@@ -15,7 +21,7 @@ x-app: &app
   cap_drop:
     - ALL
   tmpfs:
-    - /tmp:size=256m,mode=1777
+    - /tmp:size=64m,mode=1777
   restart: unless-stopped
   logging:
     driver: json-file
@@ -23,409 +29,123 @@ x-app: &app
       max-size: "10m"
       max-file: "5"
 
-services:
-  recorder:
-    <<: *app
-    container_name: alpaca-recorder
-    command:
-      - python
-      - deploy/recorder.py
-      - --out
-      - ${ALPACA_RECORDER_CORPUS_ROOT:-/app/runtime/research/recorded}
-      - --interval
-      - ${ALPACA_RECORDER_INTERVAL_SECONDS:-30}
-    environment:
-      ALPACA_AGENT_SECRETS_FILE: /run/secrets/agent_credentials
-      ALPACA_PAPER: "true"
-      ALPACA_LIVE_ENABLE: "false"
-      ALPACA_DATA_FEED: ${ALPACA_DATA_FEED:-iex}
-      ALPACA_STOCK_FEED: ${ALPACA_STOCK_FEED:-iex}
-      ALPACA_OPTIONS_FEED: ${ALPACA_OPTIONS_FEED:-indicative}
-      # Override to a new sibling under /app/runtime/research; the previous
-      # corpus is neither renamed nor merged into the forward epoch.
-      ALPACA_RECORDER_CORPUS_ROOT: ${ALPACA_RECORDER_CORPUS_ROOT:-/app/runtime/research/recorded}
-      ALPACA_RECORDER_OPTION_LIMIT: ${ALPACA_RECORDER_OPTION_LIMIT:-10}
-      ALPACA_RECORDER_OPTION_HOLD_MINUTES: ${ALPACA_RECORDER_OPTION_HOLD_MINUTES:-180}
-      ALPACA_RECORDER_FETCH_WINDOW_MINUTES: ${ALPACA_RECORDER_FETCH_WINDOW_MINUTES:-1}
-      ALPACA_RECORDER_MAX_WINDOWS_PER_CYCLE: ${ALPACA_RECORDER_MAX_WINDOWS_PER_CYCLE:-2}
-      ALPACA_RECORDER_CAPTURE_POLICY: ${ALPACA_RECORDER_CAPTURE_POLICY:-forward_only}
-      ALPACA_RECORDER_LATEST_QUOTE_PREFETCH: "${ALPACA_RECORDER_LATEST_QUOTE_PREFETCH:-0}"
-      ALPACA_RECORDER_FORWARD_OBSERVATION_MAX_LAG_MINUTES: ${ALPACA_RECORDER_FORWARD_OBSERVATION_MAX_LAG_MINUTES:-15}
-      ALPACA_RECORDER_BAR_GAP_MINUTES: ${ALPACA_RECORDER_BAR_GAP_MINUTES:-5}
-      ALPACA_RECORDER_STRICT_BAR_FEEDS: "${ALPACA_RECORDER_STRICT_BAR_FEEDS:-}"
-      ALPACA_DEPLOYMENT_COMMIT: ${ALPACA_DEPLOYMENT_COMMIT:-unknown}
-      ALPACA_DEPLOYMENT_IMAGE: ${ALPACA_DEPLOYMENT_IMAGE:-alpaca-agent-trading:${ALPACA_AGENT_IMAGE_TAG:-local}}
-      ALPACA_DEPLOYMENT_IMAGE_DIGEST: ${ALPACA_DEPLOYMENT_IMAGE_DIGEST:-}
-    secrets:
-      - source: agent_credentials
-        target: agent_credentials
-        uid: "10001"
-        gid: "10001"
-        mode: 0400
-    volumes:
-      - runtime-data:/app/runtime
-    configs:
-      - source: agent_config
-        target: /app/config.yaml
-        mode: 0444
-    healthcheck:
-      test: ["CMD", "python", "deploy/health.py", "recorder", "--path", "${ALPACA_RECORDER_CORPUS_ROOT:-/app/runtime/research/recorded}", "--config", "config.yaml", "--max-age", "300"]
-      interval: 30s
-      timeout: 5s
-      retries: 5
-      start_period: 2m
-    cpus: "${ALPACA_RECORDER_CPUS:-0.75}"
-    mem_limit: 768m
-    pids_limit: 128
-    # SIGTERM lets an active bounded fetch drain and commit its CSV/index
-    # checkpoint before the container exits, within a finite budget.
-    stop_grace_period: 2m
+x-alerts: &alerts
+  # Alert channel settings (ntfy, Telegram, webhook). Optional: without the
+  # file the services still run and only log.
+  - path: ${BOOK_ALERTS_ENV_FILE:-./deploy/alerts.env}
+    required: false
 
+services:
   trader:
     <<: *app
-    container_name: alpaca-trader
-    command: ["python", "deploy/trader_supervisor.py"]
+    container_name: book-trader
+    command: ["python", "-m", "book", "serve"]
     environment:
-      ALPACA_AGENT_SECRETS_FILE: /run/secrets/agent_credentials
+      ALPACA_SECRETS_FILE: /run/secrets/broker_credentials
+      # Paper lock. The code has no live path; this is a second, visible lock.
       ALPACA_PAPER: "true"
-      ALPACA_LIVE_ENABLE: "false"
-      ALPACA_DATA_FEED: ${ALPACA_DATA_FEED:-iex}
-      ALPACA_STOCK_FEED: ${ALPACA_STOCK_FEED:-iex}
-      ALPACA_OPTIONS_FEED: ${ALPACA_OPTIONS_FEED:-indicative}
-      # Freeze the same diagnostic catalog in the paper incumbent and shadow.
-      ALPACA_SHADOW_INCLUDE_IBR: ${ALPACA_SHADOW_INCLUDE_IBR:-1}
-      ALPACA_DEPLOYMENT_COMMIT: ${ALPACA_DEPLOYMENT_COMMIT:-unknown}
-      ALPACA_DEPLOYMENT_IMAGE: ${ALPACA_DEPLOYMENT_IMAGE:-alpaca-agent-trading:${ALPACA_AGENT_IMAGE_TAG:-local}}
-      ALPACA_DEPLOYMENT_IMAGE_DIGEST: ${ALPACA_DEPLOYMENT_IMAGE_DIGEST:-}
+      BOOK_CONFIG: /app/config.yaml
+      BOOK_RUNTIME_DIR: /app/runtime
+    env_file: *alerts
     secrets:
-      - source: agent_credentials
-        target: agent_credentials
+      - source: broker_credentials
+        target: broker_credentials
         uid: "10001"
         gid: "10001"
         mode: 0400
     configs:
-      - source: agent_config
+      - source: book_config
         target: /app/config.yaml
+        mode: 0444
+      - source: book_universe
+        target: /app/universe/stocks.csv
         mode: 0444
     volumes:
       - runtime-data:/app/runtime
-      - research-cache:/app/research/cache
-      # The shadow service is the sole writer of full-session acceptance.
-      # The paper incumbent reads this evidence; it cannot rewrite it.
-      - shadow-data:/app/shadow:ro
+      - outbox-data:/app/runtime/outbox
     healthcheck:
-      test: ["CMD", "python", "deploy/health.py", "trader", "--config", "config.yaml", "--max-age", "240"]
-      interval: 30s
-      timeout: 5s
-      retries: 5
-      start_period: 3m
-    cpus: "1.50"
-    mem_limit: 2g
-    pids_limit: 256
-    stop_grace_period: 2m
-    deploy:
-      replicas: 1
+      # Unhealthy when the heartbeat is stale, and also while paused, killed or
+      # in a drawdown pause: a trader that is not trading must not look fine.
+      test: ["CMD", "python", "-m", "book.watchdog", "--once"]
+      interval: 60s
+      timeout: 10s
+      retries: 3
+      start_period: 2m
+    cpus: "1.0"
+    mem_limit: 1g
+    pids_limit: 128
+    stop_grace_period: 1m
 
   watchdog:
     <<: *app
-    container_name: alpaca-watchdog
-    # A separate container with its own broker session, so it cannot die with
-    # the trader it watches.  It can only cancel and flatten; the mode-scoped
-    # run lock on the shared runtime volume prevents competing closers. The
-    # trader supervisor reaps an unresponsive child before recovery takes it.
-    command:
-      - python
-      - deploy/watchdog.py
-      - --config
-      - config.yaml
-      - --interval
-      - ${ALPACA_WATCHDOG_INTERVAL_SECONDS:-30}
-      - --max-heartbeat-age
-      - ${ALPACA_WATCHDOG_MAX_HEARTBEAT_AGE:-300}
+    container_name: book-watchdog
+    command: ["python", "-m", "book.watchdog"]
     environment:
-      ALPACA_AGENT_SECRETS_FILE: /run/secrets/agent_credentials
-      ALPACA_PAPER: "true"
-      ALPACA_LIVE_ENABLE: "false"
-      ALPACA_DATA_FEED: ${ALPACA_DATA_FEED:-iex}
-      ALPACA_STOCK_FEED: ${ALPACA_STOCK_FEED:-iex}
-      ALPACA_OPTIONS_FEED: ${ALPACA_OPTIONS_FEED:-indicative}
-      # Recovery constructs the same paper-incumbent runtime as the trader.
-      ALPACA_SHADOW_INCLUDE_IBR: ${ALPACA_SHADOW_INCLUDE_IBR:-1}
-      ALPACA_DEPLOYMENT_COMMIT: ${ALPACA_DEPLOYMENT_COMMIT:-unknown}
-      ALPACA_DEPLOYMENT_IMAGE: ${ALPACA_DEPLOYMENT_IMAGE:-alpaca-agent-trading:${ALPACA_AGENT_IMAGE_TAG:-local}}
-      ALPACA_DEPLOYMENT_IMAGE_DIGEST: ${ALPACA_DEPLOYMENT_IMAGE_DIGEST:-}
+      BOOK_CONFIG: /app/config.yaml
+      BOOK_RUNTIME_DIR: /app/runtime
+    env_file: *alerts
+    configs:
+      - source: book_config
+        target: /app/config.yaml
+        mode: 0444
+      - source: book_universe
+        target: /app/universe/stocks.csv
+        mode: 0444
+    volumes:
+      - runtime-data:/app/runtime:ro
+    cpus: "0.25"
+    mem_limit: 256m
+    pids_limit: 64
+
+  analyst:
+    <<: *app
+    container_name: book-analyst
+    profiles: ["analyst"]
+    command: ["python", "-m", "book.analyst", "serve"]
+    environment:
+      BOOK_CONFIG: /app/config.yaml
+      BOOK_RUNTIME_DIR: /app/runtime
+      BOOK_ANALYST_DIR: /app/analyst
+      BOOK_LLM_API_KEY_FILE: /run/secrets/llm_api_key
+    env_file: *alerts
     secrets:
-      - source: agent_credentials
-        target: agent_credentials
+      - source: llm_api_key
+        target: llm_api_key
         uid: "10001"
         gid: "10001"
         mode: 0400
     configs:
-      - source: agent_config
+      - source: book_config
         target: /app/config.yaml
         mode: 0444
+      - source: book_universe
+        target: /app/universe/stocks.csv
+        mode: 0444
     volumes:
-      - runtime-data:/app/runtime
-    healthcheck:
-      test: ["CMD", "python", "deploy/health.py", "watchdog", "--max-age", "180"]
-      interval: 30s
-      timeout: 5s
-      retries: 5
-      start_period: 1m
-    cpus: "0.25"
+      # The analyst sees the outbox only, read-only. It has no journal, no
+      # broker credentials and no route to the trader.
+      - outbox-data:/app/runtime/outbox:ro
+      - analyst-data:/app/analyst
+    cpus: "0.5"
     mem_limit: 512m
     pids_limit: 64
-    stop_grace_period: 45s
-    deploy:
-      replicas: 1
-
-  research:
-    <<: *app
-    container_name: alpaca-research
-    command:
-      - python
-      - deploy/scheduler.py
-      - --hour
-      - "3"
-      - --minute
-      - "0"
-      - --timeout-seconds
-      - ${ALPACA_RESEARCH_TIMEOUT_SECONDS:-14400}
-      - --script
-      - deploy/research-cycle.sh
-    environment:
-      ALPACA_PAPER: "true"
-      ALPACA_RESEARCH_LLM_SECRETS_FILE: /run/secrets/research_llm_credentials
-      ALPACA_DATA_FEED: ${ALPACA_DATA_FEED:-iex}
-      ALPACA_STOCK_FEED: ${ALPACA_STOCK_FEED:-iex}
-      ALPACA_OPTIONS_FEED: ${ALPACA_OPTIONS_FEED:-indicative}
-      # Scheduled research follows the deployed shares/equity lane by default.
-      # Set ALPACA_RESEARCH_VEHICLES=all (or option) to opt into other lanes.
-      ALPACA_RESEARCH_VEHICLES: ${ALPACA_RESEARCH_VEHICLES:-equity}
-      # An explicit dataset still wins in research-cycle.sh. Otherwise consume
-      # the same current-forward corpus root as recorder and shadow.
-      ALPACA_RECORDED_DATASET_ROOT: ${ALPACA_RECORDER_CORPUS_ROOT:-/app/runtime/research/recorded}
-      ALPACA_RESEARCH_DATASET: ${ALPACA_RESEARCH_DATASET:-}
-      # Refuse expensive preprocessing until enough complete, accepted
-      # forward sessions exist. Missing evidence is not a failed strategy.
-      ALPACA_RESEARCH_ACCEPTANCE_ROOT: ${ALPACA_RESEARCH_ACCEPTANCE_ROOT:-/app/shadow/session-acceptance}
-      # Calibration is default-closed and requires an explicit operator opt-in.
-      ALPACA_RESEARCH_CALIBRATION_ENABLED: ${ALPACA_RESEARCH_CALIBRATION_ENABLED:-0}
-      # A fresh Compose deployment has no paper execution journal yet.  The
-      # explicit bootstrap state permits broker-free shadow evidence collection
-      # only; its persisted calibration authorization_exit_code remains 2.
-      # Set to 0 when measured calibration must exist before shadow ingestion.
-      ALPACA_RESEARCH_CALIBRATION_BOOTSTRAP_UNKNOWN: ${ALPACA_RESEARCH_CALIBRATION_BOOTSTRAP_UNKNOWN:-1}
-      ALPACA_RESEARCH_BACKTEST: ${ALPACA_RESEARCH_BACKTEST:-1}
-      ALPACA_FACTORY_ENABLED: ${ALPACA_FACTORY_ENABLED:-1}
-      ALPACA_FACTORY_STRATEGIES: ${ALPACA_FACTORY_STRATEGIES:-12}
-      ALPACA_FACTORY_VARIANTS: ${ALPACA_FACTORY_VARIANTS:-4}
-      ALPACA_FACTORY_WORKERS: ${ALPACA_FACTORY_WORKERS:-2}
-      ALPACA_FACTORY_STARTING_CASH: ${ALPACA_FACTORY_STARTING_CASH:-100000}
-      ALPACA_FACTORY_MIN_TRADES: ${ALPACA_FACTORY_MIN_TRADES:-100}
-      ALPACA_FACTORY_MIN_SESSIONS: ${ALPACA_FACTORY_MIN_SESSIONS:-30}
-      ALPACA_FACTORY_ALPHA: ${ALPACA_FACTORY_ALPHA:-0.05}
-      ALPACA_RESEARCH_SESSION_WINDOW: ${ALPACA_RESEARCH_SESSION_WINDOW:-0}
-      ALPACA_RESEARCH_MAX_SOURCE_BYTES: ${ALPACA_RESEARCH_MAX_SOURCE_BYTES:-1073741824}
-      # Cache reuse is opt-in per immutable corpus snapshot. The identity must
-      # cover the selected partition bytes and provenance/calendar sidecars.
-      ALPACA_RESEARCH_IMMUTABLE_SOURCE_IDENTITY: ${ALPACA_RESEARCH_IMMUTABLE_SOURCE_IDENTITY:-}
-      ALPACA_RESEARCH_SNAPSHOT_ROOT: ${ALPACA_RESEARCH_SNAPSHOT_ROOT:-}
-      ALPACA_RESEARCH_SNAPSHOT_CREATE: ${ALPACA_RESEARCH_SNAPSHOT_CREATE:-0}
-      ALPACA_RESEARCH_SNAPSHOT_MAX_BYTES: ${ALPACA_RESEARCH_SNAPSHOT_MAX_BYTES:-}
-      ALPACA_RESEARCH_SNAPSHOT_MIN_FREE_BYTES: ${ALPACA_RESEARCH_SNAPSHOT_MIN_FREE_BYTES:-0}
-      ALPACA_RESEARCH_PREPROCESSING_CACHE_ROOT: ${ALPACA_RESEARCH_PREPROCESSING_CACHE_ROOT:-/app/research/cache/preprocessing}
-      # Historical catch-up may run the model-assisted diagnostic factory, but
-      # never the authorizing edge ledger or shadow-ingestion path.
-      ALPACA_FACTORY_DIAGNOSTIC_ONLY: ${ALPACA_FACTORY_DIAGNOSTIC_ONLY:-0}
-      ALPACA_FACTORY_DIAGNOSTIC_REPORT: ${ALPACA_FACTORY_DIAGNOSTIC_REPORT:-/app/runtime/research/diagnostics/factory-%s-latest.json}
-      TMPDIR: ${ALPACA_RESEARCH_TMPDIR:-/app/research/cache/tmp}
-      ALPACA_FACTORY_MAX_GENERATIONS: ${ALPACA_FACTORY_MAX_GENERATIONS:-5}
-      ALPACA_EDGE_DB: ${ALPACA_EDGE_DB:-runtime/research/edge_lab.sqlite3}
-      ALPACA_SHADOW_DB: ${ALPACA_SHADOW_DB:-/app/shadow/shadow.sqlite3}
-      ALPACA_SHADOW_INCLUDE_IBR: ${ALPACA_SHADOW_INCLUDE_IBR:-1}
-      ALPACA_SHADOW_INGEST_ENABLED: ${ALPACA_SHADOW_INGEST_ENABLED:-1}
-      ALPACA_SHADOW_MIN_TRADES: ${ALPACA_SHADOW_MIN_TRADES:-150}
-      ALPACA_SHADOW_MIN_SESSIONS: ${ALPACA_SHADOW_MIN_SESSIONS:-30}
-      PYTHON: /usr/local/bin/python
-      ALPACA_DEPLOYMENT_COMMIT: ${ALPACA_DEPLOYMENT_COMMIT:-unknown}
-      ALPACA_DEPLOYMENT_IMAGE: ${ALPACA_DEPLOYMENT_IMAGE:-alpaca-agent-trading:${ALPACA_AGENT_IMAGE_TAG:-local}}
-      ALPACA_DEPLOYMENT_IMAGE_DIGEST: ${ALPACA_DEPLOYMENT_IMAGE_DIGEST:-}
-    secrets:
-      - source: research_llm_credentials
-        target: research_llm_credentials
-        uid: "10001"
-        gid: "10001"
-        mode: 0400
-    configs:
-      - source: agent_config
-        target: /app/config.yaml
-        mode: 0444
-    volumes:
-      - runtime-data:/app/runtime
-      - research-cache:/app/research/cache
-      - research-results:/app/research/results
-      # ShadowRunner is the sole writer; research opens this WAL read-only.
-      - shadow-data:/app/shadow:ro
-    healthcheck:
-      test: ["CMD", "python", "deploy/health.py", "research", "--max-age", "180"]
-      interval: 30s
-      timeout: 5s
-      retries: 5
-      start_period: 1m
-    cpus: "1.50"
-    mem_limit: ${ALPACA_RESEARCH_MEMORY_LIMIT:-10g}
-    pids_limit: 256
-    stop_grace_period: 2m
-
-  shadow-init:
-    <<: *app
-    container_name: alpaca-shadow-init
-    # The application remains least-privilege. This short-lived initializer
-    # only repairs the ownership of the persistent WAL directory, then exits.
-    user: "0:0"
-    read_only: false
-    security_opt: []
-    cap_drop: []
-    cap_add:
-      - CHOWN
-      - DAC_OVERRIDE
-    network_mode: none
-    restart: "no"
-    environment:
-      ALPACA_DEPLOYMENT_COMMIT: ${ALPACA_DEPLOYMENT_COMMIT:-unknown}
-      ALPACA_DEPLOYMENT_IMAGE: ${ALPACA_DEPLOYMENT_IMAGE:-alpaca-agent-trading:${ALPACA_AGENT_IMAGE_TAG:-local}}
-      ALPACA_DEPLOYMENT_IMAGE_DIGEST: ${ALPACA_DEPLOYMENT_IMAGE_DIGEST:-}
-    command:
-      - sh
-      - -ec
-      - |
-        mkdir -p /app/shadow
-        chown 10001:10001 /app/shadow
-        chmod 0770 /app/shadow
-    volumes:
-      - shadow-data:/app/shadow
-
-  shadow:
-    <<: *app
-    container_name: alpaca-shadow
-    depends_on:
-      shadow-init:
-        condition: service_completed_successfully
-    # This process has no broker credentials and cannot write the recorder or
-    # EdgeLedger volumes.  Only its separate WAL database is writable.
-    command:
-      - python
-      - deploy/shadow.py
-      - --config
-      - /app/config.yaml
-      - --diagnostic
-      - --corpus
-      # Default resolved argument:
-      # - /app/runtime/research/recorded/market.csv
-      - ${ALPACA_RECORDER_CORPUS_ROOT:-/app/runtime/research/recorded}/market.csv
-      - --edge-db
-      - /app/runtime/research/edge_lab.sqlite3
-      - --shadow-db
-      - /app/shadow/shadow.sqlite3
-      - --health-file
-      - /app/shadow/health.json
-      - --interval
-      - ${ALPACA_SHADOW_INTERVAL_SECONDS:-30}
-      - --acceptance-root
-      - ${ALPACA_RESEARCH_ACCEPTANCE_ROOT:-/app/shadow/session-acceptance}
-      - --max-workers
-      - ${ALPACA_SHADOW_MAX_WORKERS:-4}
-      - --retention-days
-      - ${ALPACA_SHADOW_RETENTION_DAYS:-180}
-    environment:
-      ALPACA_PAPER: "true"
-      ALPACA_LIVE_ENABLE: "false"
-      ALPACA_DATA_FEED: ${ALPACA_DATA_FEED:-iex}
-      ALPACA_STOCK_FEED: ${ALPACA_STOCK_FEED:-iex}
-      ALPACA_OPTIONS_FEED: ${ALPACA_OPTIONS_FEED:-indicative}
-      ALPACA_RECORDER_CORPUS_ROOT: ${ALPACA_RECORDER_CORPUS_ROOT:-/app/runtime/research/recorded}
-      ALPACA_SHADOW_RETENTION_DAYS: ${ALPACA_SHADOW_RETENTION_DAYS:-180}
-      # Explicitly opt this broker-free service into the seven shared-runtime
-      # IBR arms, alongside the existing 24 rule arms. No authorizing gate changes.
-      ALPACA_SHADOW_INCLUDE_IBR: ${ALPACA_SHADOW_INCLUDE_IBR:-1}
-      # Optional, shadow-only calibrated stress overlay. A mounted artifact
-      # remains inert unless the explicit enabled switch is true.
-      ALPACA_SHADOW_STRESS_CALIBRATION_ENABLED: ${ALPACA_SHADOW_STRESS_CALIBRATION_ENABLED:-0}
-      ALPACA_SHADOW_STRESS_CALIBRATION_PATH: ${ALPACA_SHADOW_STRESS_CALIBRATION_PATH:-}
-      ALPACA_DEPLOYMENT_COMMIT: ${ALPACA_DEPLOYMENT_COMMIT:-unknown}
-      ALPACA_DEPLOYMENT_IMAGE: ${ALPACA_DEPLOYMENT_IMAGE:-alpaca-agent-trading:${ALPACA_AGENT_IMAGE_TAG:-local}}
-      ALPACA_DEPLOYMENT_IMAGE_DIGEST: ${ALPACA_DEPLOYMENT_IMAGE_DIGEST:-}
-    configs:
-      - source: agent_config
-        target: /app/config.yaml
-        mode: 0444
-    volumes:
-      - runtime-data:/app/runtime:ro
-      - shadow-data:/app/shadow
-    healthcheck:
-      test: ["CMD", "python", "deploy/health.py", "shadow", "--path", "/app/shadow/health.json", "--max-age", "180"]
-      interval: 30s
-      timeout: 5s
-      retries: 5
-      start_period: 3m
-    cpus: "${ALPACA_SHADOW_CPUS:-0.50}"
-    # A bounded raw CSV batch can expand substantially while Python validates
-    # and compacts rows. Keep this independently configurable and large enough
-    # to avoid an OOM restart before the durable source offset is advanced.
-    mem_limit: ${ALPACA_SHADOW_MEMORY_LIMIT:-2g}
-    pids_limit: 128
-    stop_grace_period: 30s
-
-  dashboard:
-    <<: *app
-    container_name: alpaca-dashboard
-    command: ["python", "deploy/dashboard.py", "--host", "0.0.0.0", "--port", "8080"]
-    environment:
-      ALPACA_PAPER: "true"
-      ALPACA_DATA_FEED: ${ALPACA_DATA_FEED:-iex}
-      ALPACA_RECORDER_CORPUS_ROOT: ${ALPACA_RECORDER_CORPUS_ROOT:-/app/runtime/research/recorded}
-      ALPACA_EDGE_DB: ${ALPACA_EDGE_DB:-runtime/research/edge_lab.sqlite3}
-      ALPACA_DEPLOYMENT_COMMIT: ${ALPACA_DEPLOYMENT_COMMIT:-unknown}
-      ALPACA_DEPLOYMENT_IMAGE: ${ALPACA_DEPLOYMENT_IMAGE:-alpaca-agent-trading:${ALPACA_AGENT_IMAGE_TAG:-local}}
-      ALPACA_DEPLOYMENT_IMAGE_DIGEST: ${ALPACA_DEPLOYMENT_IMAGE_DIGEST:-}
-    ports:
-      - "127.0.0.1:${ALPACA_DASHBOARD_PORT:-8080}:8080"
-    configs:
-      - source: agent_config
-        target: /app/config.yaml
-        mode: 0444
-    volumes:
-      - runtime-data:/app/runtime:ro
-      - research-cache:/app/research/cache:ro
-      - research-results:/app/research/results:ro
-      - shadow-data:/app/shadow:ro
-    healthcheck:
-      test: ["CMD", "python", "deploy/health.py", "dashboard"]
-      interval: 30s
-      timeout: 5s
-      retries: 3
-      start_period: 20s
-    cpus: "0.50"
-    mem_limit: 768m
-    pids_limit: 128
-    stop_grace_period: 30s
 
 configs:
-  agent_config:
-    file: ${ALPACA_AGENT_CONFIG_FILE:-./config.yaml}
+  book_config:
+    file: ${BOOK_CONFIG_FILE:-./config.yaml}
+  book_universe:
+    file: ${BOOK_UNIVERSE_FILE:-./universe/stocks.csv}
 
 secrets:
-  agent_credentials:
-    file: ${ALPACA_AGENT_SECRET_FILE:-.env}
-  research_llm_credentials:
-    # Research is autonomous in the shipped profile. Do not mount /dev/null
-    # and let the cycle silently downgrade; Compose itself requires the
-    # separate provider-secret file before this service can start.
-    file: ${ALPACA_RESEARCH_LLM_SECRET_FILE:?set ALPACA_RESEARCH_LLM_SECRET_FILE to a readable dotenv file}
+  broker_credentials:
+    # dotenv file with ALPACA_API_KEY and ALPACA_SECRET_KEY of a PAPER account.
+    file: ${BOOK_BROKER_SECRET_FILE:-./deploy/broker.env}
+  llm_api_key:
+    # A file holding only the model provider's API key. Needed for the
+    # analyst profile only.
+    file: ${BOOK_LLM_KEY_FILE:-./deploy/llm.key}
 
 volumes:
   runtime-data:
-  research-cache:
-  research-results:
-  shadow-data:
+  outbox-data:
+  analyst-data:

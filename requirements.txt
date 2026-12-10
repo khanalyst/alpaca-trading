@@ -1,5 +1,8 @@
+# Direct dependencies. requirements.lock.txt pins the full resolved set for the image.
 alpaca-py==0.45.0
+numpy>=2.2,<3
+pandas>=2.2,<4
+PyYAML==6.0.3
+# Analyst service only (imported lazily; the trader never loads them).
 anthropic==0.117.1
 openai==2.46.0
-PyYAML==6.0.3
-python-dotenv==1.2.2

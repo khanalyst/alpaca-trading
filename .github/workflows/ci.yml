@@ -10,11 +10,7 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
-    strategy:
-      fail-fast: false
-      matrix:
-        suite: [edge, factory, research, runtime]
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -22,40 +18,19 @@ jobs:
           python-version: "3.13"
           cache: pip
           cache-dependency-path: requirements.lock.txt
-      - name: Install the locked runtime
-        run: python -m pip install --disable-pip-version-check -r requirements.lock.txt
-      - name: Compile and run the assigned complete-suite shard
+      - name: Install the locked runtime and the test runner
+        run: python -m pip install --disable-pip-version-check -r requirements.lock.txt pytest
+      - name: Compile and test
         run: |
-          python -m compileall -q agent research deploy studies main.py report.py research.py
-          python deploy/test_suite.py --shard ${{ matrix.suite }}
+          python -m compileall -q book
+          python -m pytest tests -q -p no:cacheprovider
   container:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
-      - name: Validate and build the Compose deployment
+      - name: Build the image
+        run: docker build --build-arg BOOK_BUILD_COMMIT=${{ github.sha }} -t paper-book:ci .
+      - name: The image loads its config and refuses a non-paper mode
         run: |
-          cp .env.example .env
-          chmod 600 .env
-          # compose.yaml deliberately declares the research provider secret as a
-          # required variable with no default, so an operator cannot start the
-          # autonomous lane with an unreadable key file. Validation therefore
-          # has to supply one the way a real deployment does; the placeholder
-          # is never used to reach a provider.
-          printf 'OPENAI_API_KEY=ci-compose-validation-placeholder\n' > research-llm.env
-          chmod 600 research-llm.env
-          export ALPACA_RESEARCH_LLM_SECRET_FILE="$PWD/research-llm.env"
-          docker compose config --quiet
-          docker compose --profile research config --quiet
-          docker compose build
-      - name: Reject stale crypto-provider terms outside the deny boundary
-        run: |
-          if rg -n -i '\b(ccxt|usdt|funding|perpetual)\b' \
-              agent deploy research tests README.md SETUP.md OPERATIONS.md \
-              AZURE_DEPLOYMENT.md .env.example requirements.txt \
-              requirements.lock.txt Dockerfile compose.yaml \
-              --glob '*.py' --glob '*.md' --glob '*.yaml' --glob '*.yml' \
-              --glob '*.sh' --glob '*.txt' --glob '!instruments.py'; then
-            echo 'stale crypto-provider term found in active source/tests/docs' >&2
-            exit 1
-          fi
+          docker run --rm paper-book:ci python -c "from book.config import load_config; print(load_config('config.yaml').fingerprint())"

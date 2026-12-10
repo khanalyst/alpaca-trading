@@ -1,19 +1,18 @@
 ARG PYTHON_IMAGE=python:3.13.5-slim-bookworm
-ARG ALPACA_DEPLOYMENT_COMMIT=unknown
 FROM ${PYTHON_IMAGE}
 
-ARG ALPACA_DEPLOYMENT_COMMIT
+ARG BOOK_BUILD_COMMIT=unknown
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PYTHONPATH=/app \
-    ALPACA_BUILD_COMMIT=${ALPACA_DEPLOYMENT_COMMIT} \
+    BOOK_BUILD_COMMIT=${BOOK_BUILD_COMMIT} \
     TZ=UTC
 
-LABEL org.opencontainers.image.revision=${ALPACA_DEPLOYMENT_COMMIT}
+LABEL org.opencontainers.image.revision=${BOOK_BUILD_COMMIT}
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends bash ca-certificates tini \
+    && apt-get install -y --no-install-recommends ca-certificates tini \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
@@ -21,13 +20,15 @@ COPY requirements.lock.txt ./requirements.lock.txt
 RUN python -m pip install --no-cache-dir --disable-pip-version-check \
     -r requirements.lock.txt
 
-RUN groupadd --gid 10001 alpaca \
+RUN groupadd --gid 10001 book \
     && useradd --uid 10001 --gid 10001 --no-create-home \
-       --home-dir /app --shell /usr/sbin/nologin alpaca
-COPY --chown=10001:10001 . /app
-RUN mkdir -p runtime research/cache research/results/edges \
-    && chown -R 10001:10001 runtime research/cache research/results
+       --home-dir /app --shell /usr/sbin/nologin book
+COPY --chown=10001:10001 book /app/book
+COPY --chown=10001:10001 universe /app/universe
+COPY --chown=10001:10001 config.yaml /app/config.yaml
+RUN mkdir -p /app/runtime/outbox /app/analyst \
+    && chown -R 10001:10001 /app/runtime /app/analyst
 
 USER 10001:10001
 ENTRYPOINT ["/usr/bin/tini", "--"]
-CMD ["python", "deploy/trader_supervisor.py"]
+CMD ["python", "-m", "book", "serve"]

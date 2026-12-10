@@ -1,16 +1,11 @@
 .git
 .github
-.env
 .venv
 venv
 runtime
-research/cache
+tests
 __pycache__
 *.py[cod]
 .DS_Store
-vm-import
-work
-# Private backups, operator receipts and local agent scratch are never image input.
-outputs
-.codex-work
-research-llm.env
+deploy/*.env
+deploy/*.key
