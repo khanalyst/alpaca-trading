@@ -41,9 +41,9 @@ Back-test of the default book, 4 January 2016 to 8 December 2026, daily public d
 |---|---|
 | Annual return | 4.8% |
 | Annual volatility | 5.9% |
-| Sharpe ratio | 0.83 |
-| Worst drawdown | -9.4% |
-| Worst year | 2018, -5.1% |
+| Sharpe ratio | 0.82 |
+| Worst drawdown | -9.2% |
+| Worst year | 2018, -4.9% |
 | Beta to SPY | 0.22 |
 | Alpha a year | 1.6% (t 1.1) |
 | Trades a year | about 720 |
