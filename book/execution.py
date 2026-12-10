@@ -33,6 +33,7 @@ from .store import INTENT_STATUS, Store, StoreError
 CLOSE_KIND, CAT_KIND, FLAT_KIND, SMOKE_KIND = "close", "cat", "flat", "smoke"
 INTRADAY_KINDS = (CAT_KIND, FLAT_KIND)       # market day orders, settled as soon as they fill
 MOC_UNSUPPORTED_KEY = "moc_unsupported"
+SMOKE_ORDERS_KEY = "smoke_orders"             # client ids of `paper-smoke` orders not yet flat
 _MAX_RETRY = 3                                # intraday exits: at most this many re-sends a session
 
 
@@ -468,17 +469,17 @@ def reconcile_positions(store: Store, broker: Broker, *, include_unsettled: bool
     With ``include_unsettled`` the shares already filled on orders that
     ``settle`` has not booked yet (journalled on or after ``since``) count as
     expected, so a fill waiting for the reconcile run is not reported as a
-    break.
+    break.  Shares held by the operator's ``paper-smoke`` orders (state key
+    ``smoke_orders``) always count as expected: they are never lots.
     """
     expected = dict(store.net_positions())
-    if include_unsettled:
-        for row in store.orders(since=since):
-            if row["settled_at"]:
-                continue
-            order = broker.get_order(row["client_order_id"])
-            if order is not None and order.filled_qty:
-                sign = 1 if order.side == "buy" else -1
-                expected[order.symbol] = expected.get(order.symbol, 0) + sign * order.filled_qty
+    unbooked = [row["client_order_id"] for row in store.orders(since=since)
+                if not row["settled_at"]] if include_unsettled else []
+    for order_id in [*unbooked, *(store.get_state(SMOKE_ORDERS_KEY) or [])]:
+        order = broker.get_order(order_id)
+        if order is not None and order.filled_qty:
+            sign = 1 if order.side == "buy" else -1
+            expected[order.symbol] = expected.get(order.symbol, 0) + sign * order.filled_qty
     held = {symbol: item.qty for symbol, item in broker.positions().items()}
     return [Mismatch(symbol, expected.get(symbol, 0), held.get(symbol, 0))
             for symbol in sorted(set(expected) | set(held))

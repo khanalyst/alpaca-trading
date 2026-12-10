@@ -1,0 +1,689 @@
+"""The daily cycles against the simulator: close run, reconcile run, monitor,
+risk modes, and the service loop."""
+
+from __future__ import annotations
+
+import threading
+from dataclasses import replace
+from datetime import date, datetime, timedelta
+
+import pandas as pd
+import pytest
+
+from book import execution, risk, runner
+from book.models import Exposure, RiskMode, Side
+from book.sim import SimBroker, SimMarketData
+from book.store import Store, read_heartbeat
+from tests.test_execution import (Env, FlakyBroker, RejectingBroker, at, held_lot, make_config,
+                                  scenario_bars, scenario_days)
+
+BARS = scenario_bars()
+A, B, C, D = scenario_days(BARS)
+
+
+@pytest.fixture
+def env(tmp_path) -> Env:
+    built = Env.build(tmp_path, scenario_bars())
+    yield built
+    built.store.close()
+
+
+def close(env: Env, day: date, hour: int = 15, minute: int = 44, **swap) -> dict:
+    return runner.run_close(env.go(day, hour, minute), **{**env.deps(), **swap})
+
+
+def reconcile(env: Env, day: date, hour: int = 16, minute: int = 20, **swap) -> dict:
+    return runner.run_reconcile(env.go(day, hour, minute), **{**env.deps(), **swap})
+
+
+def session(env: Env, day: date) -> tuple[dict, dict]:
+    return close(env, day), reconcile(env, day)
+
+
+def decisions(env: Env, day: date) -> dict[tuple[str, str], tuple[str, int, str]]:
+    return {(row["sleeve"], row["symbol"]): (row["action"], row["qty"], row["reason"])
+            for row in env.store.decisions(day)}
+
+
+def sim_orders(env: Env, day: date) -> dict[str, tuple]:
+    prefix = f"bk-{day:%Y%m%d}"
+    return {key: (order.side, order.qty, order.type, order.time_in_force, order.status)
+            for key, order in env.world.orders.items() if key.startswith(prefix)}
+
+
+# --------------------------------------------------------------------------
+# Close run
+# --------------------------------------------------------------------------
+
+def test_happy_path_long_and_short_over_four_sessions(env):
+    first, booked = session(env, A)
+    assert (first["status"], first["entries"], first["orders"]) == ("completed", 2, 2)
+    assert sim_orders(env, A) == {
+        "bk-20251126-close-SPY-b": ("buy", 80, "market", "cls", "filled"),
+        "bk-20251126-close-QQQ-s": ("sell", 10, "market", "cls", "filled")}
+    assert (booked["status"], booked["opened_lots"]) == ("completed", 2)
+    assert env.store.net_positions() == {"QQQ": -10, "SPY": 80} == env.world.positions
+    session(env, B)
+    assert decisions(env, B) == {
+        ("etf_dip_buy", "XLF"): ("enter_long", 204, "rsi2_below_10"),
+        ("etf_dip_buy", "SPY"): ("skip", 0, "cap_per_symbol"),
+        ("stock_dip_buy", "AAPL"): ("enter_long", 5, "rsi2_below_10")}
+    third, booked = session(env, C)
+    assert (third["exits"], third["entries"], booked["closed_lots"]) == (4, 0, 4)
+    assert decisions(env, C)[("index_weak_close", "QQQ")] == ("skip", 0, "opposite_position")
+    session(env, D)
+    assert env.store.open_lots() == [] and env.world.positions == {}
+    trades = {(lot.sleeve, lot.symbol, lot.side.value, lot.qty, lot.entry_date, lot.exit_date,
+               lot.exit_reason) for lot in env.store.closed_lots()}
+    assert trades == {
+        ("index_weak_close", "SPY", "long", 80, A, C, "time_exit"),
+        ("index_rally_fade", "QQQ", "short", 10, A, C, "close_below_exit_sma"),
+        ("etf_dip_buy", "XLF", "long", 204, B, C, "close_above_exit_sma"),
+        ("stock_dip_buy", "AAPL", "long", 5, B, C, "close_above_exit_sma")}
+    # Fills at the official close; every lot carries the benchmark's close on both legs.
+    lot = next(item for item in env.store.closed_lots() if item.symbol == "XLF")
+    spy = BARS["SPY"]["close"]
+    assert lot.entry_price == pytest.approx(BARS["XLF"]["close"].loc[pd.Timestamp(B)])
+    assert (lot.benchmark_entry_price, lot.benchmark_exit_price) == pytest.approx(
+        (spy.loc[pd.Timestamp(B)], spy.loc[pd.Timestamp(C)]))
+    # Journal bookkeeping: runs, equity marks, the evaluation clock, the outbox.
+    assert [row["status"] for row in env.store.list_runs("close")] == ["completed"] * 4
+    assert [row["status"] for row in env.store.list_runs("reconcile")] == ["completed"] * 4
+    assert [row["session_date"] for row in env.store.equity_closes()] == [
+        day.isoformat() for day in (A, B, C, D)]
+    assert env.store.get_state(runner.EVALUATION_START_KEY) == A.isoformat()
+    for day in (A, B, C, D):
+        folder = env.store.runtime_dir / "outbox" / day.isoformat()
+        assert (folder / "decision.json").exists() and (folder / "close.json").exists()
+    assert env.notifier.titles("critical") == [] and env.notifier.titles("warning") == []
+    assert env.notifier.titles("info")[:2] == [f"Close run {A}", f"Reconciled {A}"]
+
+
+def test_a_second_close_run_returns_the_first_and_sends_nothing(env):
+    first = close(env, B)
+    before = dict(env.world.orders)
+    again = close(env, B, 15, 46)
+    assert again == {**first, "already_completed": True}
+    assert env.world.orders == before and len(env.store.orders(B)) == 4
+    # Even after the window has closed the completed run is simply reported.
+    assert close(env, B, 15, 58)["already_completed"] is True
+    assert env.notifier.titles("critical") == []
+
+
+@pytest.mark.parametrize("after", [False, True])
+def test_a_crash_around_submission_is_resumed_without_duplicates(env, after):
+    broker = FlakyBroker(env.world, after=after, error=RuntimeError)
+    failed = close(env, B, broker=broker)
+    assert failed["status"] == "failed" and "connection lost" in failed["error"]
+    assert env.store.get_run("close", B)["status"] == "failed"
+    assert env.notifier.titles("critical") == ["Close run failed"]
+    planned = env.store.decisions(B)
+    env.world.set_drift_bps(40.0)                       # prices have moved since the decision
+    resumed = close(env, B, 15, 46, broker=broker)
+    assert (resumed["status"], resumed["entries"], resumed["orders"]) == ("completed", 4, 4)
+    assert broker.submissions == 4
+    assert sim_orders(env, B) == {
+        "bk-20251127-close-AAPL-b": ("buy", 5, "market", "cls", "accepted"),
+        "bk-20251127-close-QQQ-s": ("sell", 10, "market", "cls", "accepted"),
+        "bk-20251127-close-SPY-b": ("buy", 81, "market", "cls", "accepted"),
+        "bk-20251127-close-XLF-b": ("buy", 204, "market", "cls", "accepted")}
+    # The resumed run sends the decisions it journalled, not a fresh set.
+    again = env.store.decisions(B)
+    assert [(row["decision_id"], row["qty"], row["ref_price"]) for row in again] == [
+        (row["decision_id"], row["qty"], row["ref_price"]) for row in planned]
+    assert reconcile(env, B)["opened_lots"] == 4
+    assert execution.reconcile_positions(env.store, env.broker) == []
+
+
+def test_a_crash_after_the_decision_but_before_any_order_is_resumed(env, monkeypatch):
+    calls = {"n": 0}
+    real = execution.submit_plan
+
+    def flaky(*args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("power cut")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(execution, "submit_plan", flaky)
+    assert close(env, B)["status"] == "failed"
+    assert env.store.orders(B) == [] and len(env.store.decisions(B)) == 5
+    assert close(env, B, 15, 45)["orders"] == 4 and len(env.world.orders) == 4
+
+
+@pytest.mark.parametrize("hour, minute", [(15, 56), (15, 59)])
+def test_too_late_refuses_to_trade_and_alerts(env, hour, minute):
+    result = close(env, B, hour, minute)
+    assert result["status"] == "too_late"
+    assert env.world.orders == {} and env.store.get_run("close", B) is None
+    assert env.notifier.titles("critical") == ["Missed close run"]
+
+
+def test_between_the_cls_cutoff_and_the_deadline_orders_are_limits(env):
+    result = close(env, B, 15, 52)
+    assert result["status"] == "completed"
+    assert {order[2:4] for order in sim_orders(env, B).values()} == {("limit", "day")}
+    assert reconcile(env, B)["opened_lots"] == 4
+
+
+@pytest.mark.parametrize("day, hour, minute", [(B, 9, 29), (B, 16, 0), (B, 19, 5), (B, 23, 30),
+                                               (date(2025, 11, 29), 15, 44)])
+def test_outside_the_session_nothing_happens(env, day, hour, minute):
+    assert close(env, day, hour, minute) == {"status": "not_in_session"}
+    assert env.world.orders == {} and env.store.list_runs() == []
+    assert env.notifier.sent == []
+
+
+def test_an_early_close_moves_every_deadline(tmp_path):
+    def outcome(hour: int, minute: int) -> tuple[str, set]:
+        env = Env.build(tmp_path / f"{hour}{minute}", scenario_bars(), early_closes=[B])
+        result = close(env, B, hour, minute)
+        env.store.close()
+        return result["status"], {order[2:4] for order in sim_orders(env, B).values()}
+
+    assert outcome(12, 44) == ("completed", {("market", "cls")})
+    assert outcome(12, 50) == ("completed", {("limit", "day")})     # cls cutoff is 12:49
+    assert outcome(12, 56) == ("too_late", set())
+    assert outcome(15, 44) == ("not_in_session", set())
+
+
+def test_partial_entry_and_an_unfilled_exit_that_is_retried_next_session(env):
+    session(env, A)
+    close(env, B)
+    env.world.partial_fill_next("XLF", 0.5)
+    reconcile(env, B)
+    assert {lot.symbol: lot.qty for lot in env.store.open_lots()}["XLF"] == 102
+    close(env, C)
+    env.world.partial_fill_next("AAPL", 0.0)
+    env.world.partial_fill_next("SPY", 0.25)
+    booked = reconcile(env, C)
+    assert sorted(booked["unfilled_exits"]) == ["20251126-index_weak_close-SPY",
+                                                "20251127-stock_dip_buy-AAPL"]
+    assert {lot.symbol: lot.qty for lot in env.store.open_lots()} == {"AAPL": 5, "SPY": 60}
+    assert env.store.orders(C)[0]["status"] in ("expired", "filled")
+    level, title, body = env.notifier.sent[-1]
+    assert (level, title) == ("warning", f"Reconciled {C}") and "Exits not filled" in body
+    assert booked["mismatches"] == []
+    # The next session judges the lots again and gets them out.
+    last, booked = session(env, D)
+    assert decisions(env, D) == {
+        ("index_weak_close", "SPY"): ("exit", 60, "time_exit"),
+        ("stock_dip_buy", "AAPL"): ("exit", 5, "close_above_exit_sma")}
+    assert env.store.open_lots() == [] and env.world.positions == {}
+    exits = {(lot.symbol, lot.qty, lot.exit_date) for lot in env.store.closed_lots()}
+    assert {("SPY", 20, C), ("SPY", 60, D), ("AAPL", 5, D), ("XLF", 102, C)} <= exits
+
+
+def test_an_internal_cross_with_zero_net_needs_no_order(tmp_path):
+    bars = scenario_bars()
+    stamp = pd.Timestamp(B)
+    bars["SPY"].loc[stamp, "low"] = bars["SPY"].loc[stamp, "close"] * 0.9   # not a weak close
+    env = Env.build(tmp_path, bars)
+    now = env.go(B, 15, 44)
+    qty = int(100_000 * 0.10 // env.world.price("SPY"))
+    lot = held_lot(env, "SPY", qty, sleeve="index_weak_close", price=120.0,
+                   entry_date=bars["SPY"].index[-10].date())
+    result = runner.run_close(now, **env.deps())
+    assert decisions(env, B)[("index_weak_close", "SPY")] == ("exit", qty, "time_exit")
+    assert decisions(env, B)[("etf_dip_buy", "SPY")] == ("enter_long", qty, "rsi2_below_10")
+    assert result["orders"] == 3 and not any("SPY" in key for key in env.world.orders)
+    booked = reconcile(env, B)
+    assert (booked["opened_lots"], booked["closed_lots"], booked["mismatches"]) == (4, 1, [])
+    close_price = float(bars["SPY"].loc[stamp, "close"])
+    assert env.store.get_lot(lot.lot_id).exit_price == pytest.approx(close_price)
+    assert env.store.get_lot("20251127-etf_dip_buy-SPY").entry_price == pytest.approx(close_price)
+    assert env.world.positions["SPY"] == qty
+    env.store.close()
+
+
+def test_a_rejected_order_is_journalled_and_alerted_and_the_rest_proceed(env):
+    broker = RejectingBroker(env.world, {"AAPL"})
+    result = close(env, B, broker=broker)
+    assert result["status"] == "completed" and result["moc_fallback"] is True
+    assert [order_id for order_id, _ in result["rejected"]] == [
+        "bk-20251127-close-AAPL-b", "bk-20251127-close-AAPL-b-r1"]
+    # The first refusal flags the session: every later order is a limit day order.
+    assert {key: value[2:4] for key, value in sim_orders(env, B).items()} == {
+        "bk-20251127-close-QQQ-s": ("limit", "day"), "bk-20251127-close-SPY-b": ("limit", "day"),
+        "bk-20251127-close-XLF-b": ("limit", "day")}
+    assert "Market-on-close order refused" in env.notifier.titles("warning")
+    assert "2 order(s) rejected or unanswered" in env.notifier.titles("warning")
+    booked = reconcile(env, B)
+    assert booked["opened_lots"] == 3 and booked["mismatches"] == []
+    assert {row["status"] for row in env.store.orders(B)} == {"rejected", "filled"}
+
+
+# --------------------------------------------------------------------------
+# Reconciliation breaks and foreign orders
+# --------------------------------------------------------------------------
+
+def test_a_position_break_blocks_entries_and_that_symbols_exit_only(env):
+    session(env, A)
+    session(env, B)
+    env.go(C, 10, 0)
+    env.world.inject_position("XLF", 209)               # five shares the journal knows nothing of
+    result = close(env, C)
+    assert result["entries_block_reason"] == "unreconciled_position"
+    assert result["blocked_symbols"]["XLF"] == "unreconciled_position"
+    made = decisions(env, C)
+    assert ("etf_dip_buy", "XLF") not in made            # its exit is withheld
+    assert made[("index_weak_close", "QQQ")] == ("skip", 0,
+                                                 "entries_blocked:unreconciled_position")
+    assert {key for key, value in made.items() if value[0] == "exit"} == {
+        ("index_weak_close", "SPY"), ("index_rally_fade", "QQQ"), ("stock_dip_buy", "AAPL")}
+    assert not any("XLF" in key for key in sim_orders(env, C))
+    assert env.notifier.titles("critical") == ["Positions do not reconcile", "Exit withheld"]
+    booked = reconcile(env, C)
+    assert env.world.positions == {"XLF": 209}           # untouched: neither traded nor fixed
+    assert booked["mismatches"] == [{"symbol": "XLF", "journal_qty": 204, "broker_qty": 209}]
+    assert "Positions do not reconcile after the close" in env.notifier.titles("critical")
+
+
+def test_a_foreign_order_freezes_its_symbol_and_is_never_touched(env):
+    session(env, A)
+    env.go(B, 10, 0)
+    env.world.inject_foreign_order("AAPL", "buy", 3, limit_price=100.0)
+    result = close(env, B)
+    assert result["blocked_symbols"]["AAPL"] == "foreign_order"
+    assert result["entries_block_reason"] == ""
+    made = decisions(env, B)
+    assert made[("stock_dip_buy", "AAPL")] == ("skip", 0, "symbol_blocked:foreign_order")
+    assert made[("etf_dip_buy", "XLF")][0] == "enter_long"
+    assert env.world.orders["manual-1"].status == "new"
+    assert env.notifier.titles("critical") == ["Foreign open order"]
+    reconcile(env, B)
+    # A foreign order in a symbol with an exit due: the exit waits for the operator.
+    env.go(C, 10, 0)
+    env.world.inject_foreign_order("XLF", "sell", 1, client_order_id="manual-2")
+    close(env, C)
+    assert ("etf_dip_buy", "XLF") not in decisions(env, C)
+    assert not any("XLF" in key for key in sim_orders(env, C))
+    assert env.world.orders["manual-2"].status == "new"
+    assert "Exit withheld" in env.notifier.titles("critical")
+
+
+# --------------------------------------------------------------------------
+# Risk modes
+# --------------------------------------------------------------------------
+
+def test_daily_loss_stop_blocks_entries_that_session_and_lapses_the_next(env):
+    session(env, A)
+    env.go(B, 10, 0)
+    env.world.cash -= 2_500.0
+    result = close(env, B)
+    assert result["risk_mode"] == "daily_loss_stop" and result["entries"] == 0
+    assert decisions(env, B)[("etf_dip_buy", "XLF")] == ("skip", 0,
+                                                         "entries_blocked:daily_loss_stop")
+    assert env.notifier.titles("warning") == ["Risk mode daily_loss_stop"]
+    assert read_heartbeat(env.store.heartbeat_path)["status"] == "daily_loss_stop"
+    reconcile(env, B)
+    result = close(env, C)
+    assert result["risk_mode"] == "running" and result["exits"] == 2
+    assert decisions(env, C)[("index_weak_close", "QQQ")][2] == "opposite_position"
+
+
+def test_drawdown_pause_holds_until_acknowledged_and_survives_a_restart(env, tmp_path):
+    env.store.record_equity(at(date(2025, 11, 25), 16, 20), date(2025, 11, 25), "close",
+                            replace(env.broker.account(), equity=115_000.0), Exposure())
+    session(env, A)
+    assert risk.current_mode(env.store, A) is RiskMode.DRAWDOWN_PAUSE
+    assert "Risk mode drawdown_pause" in env.notifier.titles("critical")
+    assert env.store.open_lots() == []                   # no entries on A
+    env.store.close()
+    env.store = Store(tmp_path / "runtime", clock=lambda: env.world.now)    # restart
+    result = close(env, B)
+    assert result["risk_mode"] == "drawdown_pause" and result["entries"] == 0
+    with pytest.raises(risk.RiskError):
+        risk.resume(env.store, today=B)
+    risk.resume(env.store, today=B, ack_drawdown=True, equity=env.broker.account().equity)
+    assert risk.current_mode(env.store, B) is RiskMode.RUNNING
+
+
+def test_killed_sends_nothing_and_paused_still_exits(env):
+    session(env, A)
+    session(env, B)
+    risk.kill(env.store, "test")
+    result = close(env, C)
+    assert result["status"] == "killed"
+    assert sim_orders(env, C) == {} and env.store.decisions(C) == []
+    assert read_heartbeat(env.store.heartbeat_path)["status"] == "killed"
+    # A killed run counts as done for the session; the lots wait for the next one.
+    risk.unkill(env.store)
+    reconcile(env, C)
+    assert risk.current_mode(env.store, D) is RiskMode.PAUSED
+    result = close(env, D)
+    assert (result["risk_mode"], result["entries"]) == ("paused", 0)
+    assert result["exits"] >= 3 and len(sim_orders(env, D)) == result["orders"]
+
+
+# --------------------------------------------------------------------------
+# Reconcile run
+# --------------------------------------------------------------------------
+
+class LateData(SimMarketData):
+    """Daily bars that do not show today's session until ``published``."""
+
+    published = False
+
+    def daily_bars(self, symbols, start, end):
+        out = super().daily_bars(symbols, start, end)
+        if self.published:
+            return out
+        today = pd.Timestamp(self.world.now.date())
+        trimmed = {symbol: frame[frame.index < today] for symbol, frame in out.items()}
+        return {symbol: frame for symbol, frame in trimmed.items() if len(frame)}
+
+
+def test_reconcile_waits_for_the_official_close_then_books_everything(env):
+    close(env, B)
+    data = LateData(env.world)
+    assert reconcile(env, B, 16, 19) == {"status": "not_due", "session_date": B.isoformat()}
+    waiting = reconcile(env, B, 16, 20, data=data)
+    assert waiting == {"status": "waiting_for_official_close", "session_date": B.isoformat()}
+    assert env.store.get_run("reconcile", B) is None and env.store.open_lots() == []
+    assert env.store.equity_closes() == []
+    data.published = True
+    booked = reconcile(env, B, 16, 25, data=data)
+    assert (booked["status"], booked["opened_lots"], booked["stand_in_closes"]) == (
+        "completed", 4, [])
+    again = reconcile(env, B, 16, 30, data=data)
+    assert again == {**booked, "already_completed": True}
+    assert len(env.store.open_lots()) == 4 and len(env.store.equity_closes()) == 1
+
+
+def test_after_sixty_minutes_the_last_known_price_stands_in(env):
+    close(env, B)
+    data = LateData(env.world)
+    assert reconcile(env, B, 16, 59, data=data)["status"] == "waiting_for_official_close"
+    booked = reconcile(env, B, 17, 0, data=data)
+    assert booked["status"] == "completed" and booked["opened_lots"] == 4
+    assert booked["stand_in_closes"] == ["AAPL", "QQQ", "SPY", "XLF"]
+    assert "No official close" in env.notifier.titles("warning")
+    assert all(lot.benchmark_entry_price for lot in env.store.open_lots())
+
+
+class StickyBroker(SimBroker):
+    """Reports every book order as still working until ``released``."""
+
+    def __init__(self, world) -> None:
+        super().__init__(world)
+        self.released, self.cancelled = False, []
+
+    def get_order(self, client_order_id):
+        order = super().get_order(client_order_id)
+        if order is None or self.released:
+            return order
+        return replace(order, status="partially_filled")
+
+    def cancel(self, client_order_id) -> None:
+        self.cancelled.append(client_order_id)
+
+
+@pytest.mark.parametrize("style, minute, cancelled", [("moc", 44, 0), ("limit_near_close", 55, 4)])
+def test_orders_still_working_keep_the_session_pending(tmp_path, style, minute, cancelled):
+    config = make_config(tmp_path, execution={"style": style})
+    env = Env.build(tmp_path, scenario_bars(), config)
+    assert close(env, B, 15, minute)["orders"] == 4
+    broker = StickyBroker(env.world)
+    pending = reconcile(env, B, broker=broker)
+    assert pending["status"] == "pending" and len(pending["pending_orders"]) == 4
+    assert pending["mismatches"] == []                   # the fills are known, just not booked
+    assert env.store.get_run("reconcile", B)["status"] == "running"
+    assert env.store.open_lots() == []
+    # A cls order is final and is never cancelled; a working limit day order is.
+    assert len(broker.cancelled) == cancelled
+    broker.released = True
+    done = reconcile(env, B, 16, 25, broker=broker)
+    assert (done["status"], done["opened_lots"]) == ("completed", 4)
+    env.store.close()
+
+
+def test_an_earlier_session_can_be_reconciled_later_without_touching_equity_or_risk(env):
+    session(env, A)
+    close(env, B)
+    env.go(C, 10, 0)                                     # the next session is already open
+    env.world.cash -= 5_000.0                            # would trip the daily stop if evaluated
+    booked = runner.run_reconcile(env.world.now, session_date=B, **env.deps())
+    assert (booked["status"], booked["opened_lots"], booked["equity"]) == ("completed", 2, None)
+    assert [row["session_date"] for row in env.store.equity_closes()] == [A.isoformat()]
+    assert risk.current_mode(env.store, C) is RiskMode.RUNNING
+    assert {lot.entry_date for lot in env.store.open_lots()} == {A, B}
+
+
+def test_reconcile_reports_an_order_rejected_after_acceptance(env):
+    close(env, B)
+    env.world.reject_next("AAPL", "halted", at_close=True)
+    booked = reconcile(env, B)
+    assert booked["opened_lots"] == 3
+    assert "Order rejected after acceptance" in env.notifier.titles("warning")
+
+
+# --------------------------------------------------------------------------
+# Monitor
+# --------------------------------------------------------------------------
+
+def stressed(env: Env) -> None:
+    """A long and a short stock lot far under water, and an ETF lot likewise."""
+    held_lot(env, "AAPL", 10, sleeve="stock_dip_buy", price=env.world.price("AAPL") * 1.2,
+             entry_date=A)
+    held_lot(env, "JPM", 10, side=Side.SHORT, sleeve="stock_dip_buy",
+             price=env.world.price("JPM") / 1.2, entry_date=A)
+    held_lot(env, "SPY", 10, price=env.world.price("SPY") * 2, entry_date=A)
+
+
+def test_monitor_sends_catastrophe_exits_for_long_and_short_stock_lots(env):
+    now = env.go(B, 11, 0)
+    stressed(env)
+    result = runner.run_monitor(now, **env.deps())
+    assert result["catastrophe_exits"] == ["bk-20251127-cat-AAPL-s", "bk-20251127-cat-JPM-b"]
+    assert sim_orders(env, B) == {
+        "bk-20251127-cat-AAPL-s": ("sell", 10, "market", "day", "filled"),
+        "bk-20251127-cat-JPM-b": ("buy", 10, "market", "day", "filled")}
+    # Booked in the same pass through the settle path; the ETF lot has no such exit.
+    assert [lot.symbol for lot in env.store.open_lots()] == ["SPY"]
+    assert {lot.exit_reason for lot in env.store.closed_lots()} == {"catastrophe_exit"}
+    assert result["mismatches"] == [] and env.world.positions == {"SPY": 10}
+    assert env.notifier.titles("critical") == ["Catastrophe exit"]
+    beat = read_heartbeat(env.store.heartbeat_path)
+    assert (beat["status"], beat["detail"]["cycle"]) == ("ok", "monitor")
+    # A later pass has nothing left to do, and the close run starts from a clean book.
+    again = runner.run_monitor(env.go(B, 11, 5), **env.deps())
+    assert again["catastrophe_exits"] == [] and len(env.world.orders) == 2
+    assert close(env, B)["entries_block_reason"] == ""
+
+
+@pytest.mark.parametrize("hour, minute, killed", [(9, 33, False), (15, 40, False), (11, 0, True)])
+def test_no_catastrophe_exit_outside_its_window_or_when_killed(env, hour, minute, killed):
+    now = env.go(B, hour, minute)
+    stressed(env)
+    if killed:
+        risk.kill(env.store, "test")
+    result = runner.run_monitor(now, **env.deps())
+    assert result["catastrophe_exits"] == [] and env.world.orders == {}
+    assert len(env.store.open_lots()) == 3
+
+
+def test_no_second_order_in_a_symbol_that_has_one_working(env):
+    now = env.go(B, 11, 0)
+    stressed(env)
+    env.world.inject_foreign_order("AAPL", "sell", 10, limit_price=500.0)
+    result = runner.run_monitor(now, **env.deps())
+    assert result["catastrophe_exits"] == ["bk-20251127-cat-JPM-b"]
+    assert not any("AAPL" in key for key in sim_orders(env, B))
+
+
+def test_monitor_outside_the_session_does_nothing(env):
+    assert runner.run_monitor(env.go(B, 8, 0), **env.deps()) == {"status": "not_in_session"}
+    assert runner.run_monitor(env.go(B, 16, 0), **env.deps()) == {"status": "not_in_session"}
+    assert env.store.list_runs() == [] and not env.store.heartbeat_path.exists()
+
+
+def test_monitor_applies_the_risk_rules_and_records_intraday_equity(env):
+    now = env.go(B, 11, 0)
+    env.world.cash -= 3_000.0
+    result = runner.run_monitor(now, **env.deps())
+    assert result["risk_mode"] == "daily_loss_stop"
+    assert env.notifier.titles("warning") == ["Risk mode daily_loss_stop"]
+    assert read_heartbeat(env.store.heartbeat_path)["status"] == "daily_loss_stop"
+    runner.run_monitor(env.go(B, 11, 5), **env.deps())
+    assert env.notifier.titles("warning") == ["Risk mode daily_loss_stop"]    # said once
+    marks = env.store._rows("SELECT kind, equity FROM equity")
+    assert [row["kind"] for row in marks] == ["intraday", "intraday"]
+    assert len(env.store.list_runs("monitor")) == 1      # one row per session
+
+
+def test_monitor_warns_about_breaks_and_possible_corporate_actions(env):
+    now = env.go(B, 11, 0)
+    held_lot(env, "JPM", 10, sleeve="stock_dip_buy", price=env.world.price("JPM"), entry_date=A)
+    env.world.inject_position("XLF", 4)
+    env.world.set_drift_bps(-4_000.0, "JPM")            # a 40% gap since yesterday's close
+    result = runner.run_monitor(now, **{**env.deps(), "config": replace(
+        env.config, risk=replace(env.config.risk, daily_loss_stop_pct=0.2))})
+    assert result["mismatches"] == [{"symbol": "XLF", "journal_qty": 0, "broker_qty": 4}]
+    warnings = env.notifier.titles("warning")
+    assert "JPM moved -40%" in warnings and "Positions do not reconcile" in warnings
+
+
+class RejectsLater(SimBroker):
+    """Reports one accepted order as rejected when it is looked up."""
+
+    def __init__(self, world, order_id: str) -> None:
+        super().__init__(world)
+        self.order_id = order_id
+
+    def get_order(self, client_order_id):
+        order = super().get_order(client_order_id)
+        if order is not None and client_order_id == self.order_id:
+            return replace(order, status="rejected", reject_reason="not shortable today")
+        return order
+
+
+def test_monitor_finds_orders_rejected_after_acceptance_and_says_so_once(env):
+    close(env, A, 15, 30, config=replace(env.config, execution=replace(
+        env.config.execution, decision_minutes_before_close=30)))
+    broker = RejectsLater(env.world, "bk-20251126-close-QQQ-s")
+    first = runner.run_monitor(env.go(A, 15, 35), **{**env.deps(), "broker": broker})
+    assert first["rejected"] == ["bk-20251126-close-QQQ-s"]
+    second = runner.run_monitor(env.go(A, 15, 40), **{**env.deps(), "broker": broker})
+    assert second["rejected"] == []
+    assert env.notifier.titles("warning") == ["Order rejected after acceptance"]
+    row = next(row for row in env.store.orders(A) if row["symbol"] == "QQQ")
+    assert (row["status"], row["reject_reason"]) == ("rejected", "not shortable today")
+
+
+# --------------------------------------------------------------------------
+# The service loop
+# --------------------------------------------------------------------------
+
+def run_day(env: Env, day: date, start: tuple[int, int], end: tuple[int, int],
+            state: dict | None = None, step: int = 1) -> list[tuple[str, str]]:
+    """Drive ``tick`` through a day in ``step``-minute steps; returns (HH:MM, action)."""
+    state = {} if state is None else state
+    now, stop = at(day, *start), at(day, *end)
+    log = []
+    while now <= stop:
+        env.world.set_time(now)
+        log += [(f"{now:%H:%M}", action) for action in runner.tick(now, state, **env.deps())]
+        now += timedelta(minutes=step)
+    return log
+
+
+def test_tick_sequences_a_whole_session(env):
+    log = run_day(env, B, (9, 0), (17, 30))
+    monitors = [stamp for stamp, action in log if action == "monitor:completed"]
+    assert monitors[0] == "09:30" and monitors[1] == "09:35" and monitors[-1] == "15:55"
+    assert len(monitors) == 78
+    assert [item for item in log if item[1].startswith("close")] == [("15:44", "close:completed")]
+    assert [item for item in log if item[1].startswith("reconcile")] == [
+        ("16:20", "reconcile:completed")]
+    beats = [stamp for stamp, action in log if action == "heartbeat"]
+    assert beats[:6] == ["09:00", "09:05", "09:10", "09:15", "09:20", "09:25"]
+    assert beats[-1] == "17:30" and "16:00" in beats
+    assert len(env.store.open_lots()) == 4
+    assert env.notifier.titles("critical") == []
+
+
+def test_tick_retries_the_reconcile_every_five_minutes_then_gives_up_loudly(env):
+    close(env, B)
+    data = LateData(env.world)
+    env.data = data
+    log = run_day(env, B, (16, 10), (17, 20))
+    tries = [item for item in log if item[1].startswith("reconcile")]
+    assert tries[:3] == [("16:20", "reconcile:waiting_for_official_close"),
+                         ("16:25", "reconcile:waiting_for_official_close"),
+                         ("16:30", "reconcile:waiting_for_official_close")]
+    assert tries[-1] == ("17:00", "reconcile:completed") and len(tries) == 9
+    assert env.notifier.titles("critical") == []
+
+
+def test_tick_gives_up_on_a_session_that_cannot_be_reconciled(env):
+    close(env, B)
+    env.broker = StickyBroker(env.world)
+    log = run_day(env, B, (16, 20), (17, 30))
+    tries = [item for item in log if item[1].startswith("reconcile")]
+    assert tries[-1] == ("17:00", "reconcile:pending") and len(tries) == 9
+    assert env.notifier.titles("critical") == ["Session not reconciled"]
+
+
+def test_a_late_start_inside_the_window_still_runs_the_close(env):
+    log = run_day(env, B, (15, 50), (15, 59))
+    assert ("15:50", "close:completed") in log
+    assert {order[2:4] for order in sim_orders(env, B).values()} == {("limit", "day")}
+
+
+def test_a_late_start_after_the_window_alerts_once_and_sends_nothing(env):
+    log = run_day(env, B, (15, 57), (16, 30))
+    assert [item for item in log if item[1].startswith("close")] == [("15:57", "close:too_late")]
+    assert env.world.orders == {}
+    assert env.notifier.titles("critical") == ["Missed close run"]
+    assert ("16:20", "reconcile:completed") in log       # the day is still marked and packed
+
+
+def test_a_start_after_the_close_reports_the_missed_run(env):
+    log = run_day(env, B, (16, 40), (16, 45))
+    assert env.notifier.titles("critical") == ["Missed close run"]
+    assert ("16:40", "reconcile:completed") in log
+
+
+def test_a_restart_catches_up_an_unreconciled_session(env):
+    session(env, A)
+    close(env, B)                                        # the trader dies before reconciling B
+    log = run_day(env, C, (9, 0), (9, 5))
+    assert log[0] == ("09:00", "catch_up_reconcile:completed")
+    assert env.store.get_run("reconcile", B)["status"] == "completed"
+    assert {lot.entry_date for lot in env.store.open_lots()} == {A, B}
+    # With the journal caught up, the day's close run trades normally.
+    assert close(env, C)["exits"] == 4
+
+
+def test_a_failing_cycle_is_journalled_and_the_loop_goes_on(env, monkeypatch):
+    def boom(*args, **kwargs):
+        raise RuntimeError("monitor broke")
+
+    monkeypatch.setattr(runner, "run_monitor", boom)
+    log = run_day(env, B, (10, 0), (10, 6))
+    assert [action for _, action in log] == ["monitor:error", "monitor:error"]
+    assert read_heartbeat(env.store.heartbeat_path)["status"] == "error"
+    assert env.notifier.titles("critical") == ["monitor cycle failed"] * 2
+
+
+def test_serve_runs_until_stopped_and_leaves_the_risk_mode_alone(env):
+    risk.pause(env.store, "operator")
+    stop = threading.Event()
+    moments = iter(at(B, 10, minute) for minute in range(0, 59))
+    naps = []
+
+    def sleep(seconds: float) -> None:
+        naps.append(seconds)
+        env.world.set_time(at(B, 10, len(naps)))
+        if len(naps) == 3:
+            stop.set()
+
+    env.go(B, 10, 0)
+    runner.serve(clock=lambda: next(moments), sleep=sleep, stop=stop, step_seconds=7.0,
+                 **env.deps())
+    assert naps == [7.0, 7.0, 7.0]
+    kinds = [row["kind"] for row in env.store.events()]
+    assert kinds[1] == "serve_started" and kinds[-1] == "serve_stopped"
+    assert risk.current_mode(env.store, B) is RiskMode.PAUSED
+    assert read_heartbeat(env.store.heartbeat_path)["status"] == "paused"

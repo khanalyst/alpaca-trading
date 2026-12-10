@@ -28,10 +28,11 @@ from . import execution, outbox, risk
 from .alerts import NullNotifier
 from .config import Config
 from .interfaces import Broker, MarketData, Notifier
-from .models import (BAR_COLUMNS, NEW_YORK, UTC, Action, BookPlan, Decision, Exposure, Group,
-                     Instrument, Lot, OrderIntent, Quote, RiskMode, SessionDay, Side,
-                     SleeveContext, SleeveOutput, to_jsonable)
+from .models import (BAR_COLUMNS, NEW_YORK, UTC, AccountSnapshot, Action, BookPlan, Decision,
+                     Exposure, Group, Instrument, Lot, OrderIntent, Quote, RiskMode, SessionDay,
+                     Side, SleeveContext, SleeveOutput, to_jsonable)
 from .portfolio import exposure, plan_book
+from .report import BENCHMARK_CLOSES_KEY, EVALUATION_START_KEY
 from .sim import SimBroker, SimMarketData, SimWorld
 from .sleeves import build_sleeves
 from .store import Store
@@ -40,11 +41,11 @@ from .version import code_version
 
 log = logging.getLogger(__name__)
 
+CLOSE_RETRY = timedelta(seconds=60)            # pause before a failed close run is tried again
 RECONCILE_RETRY = timedelta(minutes=5)
 RECONCILE_GIVE_UP = timedelta(minutes=60)      # then closes are replaced by stand-ins
 CAT_MARGIN = timedelta(minutes=5)              # no catastrophe exit this close to open or decision
 CORPORATE_ACTION_MOVE = 0.35
-EVALUATION_START_KEY = "evaluation_start"
 _PLAN_KEY = "close_plan"
 _FLAGS_KEY = "asset_flags"
 
@@ -79,7 +80,7 @@ def _beat(store: Store, mode: RiskMode, now: datetime, detail: Mapping[str, Any]
 
 
 def _apply_risk(store: Store, notifier: Notifier, broker: Broker, config: Config, day: date,
-                now: datetime) -> tuple[Any, RiskMode]:
+                now: datetime) -> tuple[AccountSnapshot, RiskMode]:
     """Evaluate the automatic risk rules on the current account, alert every
     change, and return the account with the mode now in force."""
     account = broker.account()
@@ -217,7 +218,8 @@ def run_close(now: datetime, *, broker: Broker, data: MarketData, store: Store,
         log.exception("close run failed")
         store.finish_run(run["run_id"], "failed", f"{type(exc).__name__}: {exc}")
         _say(store, notifier, now, "critical", "close_run_failed", "Close run failed",
-             f"{type(exc).__name__}: {exc}. It can be retried until the window closes.")
+             f"{type(exc).__name__}: {exc}. It can be retried until the window closes.",
+             key=f"close-failed-{day}")
         return {"status": "failed", "session_date": day.isoformat(), "error": str(exc)}
     store.finish_run(run["run_id"], "completed", json.dumps(summary))
     if store.get_state(EVALUATION_START_KEY) is None:
@@ -330,7 +332,9 @@ def _blocked_symbols(broker: Broker, store: Store, notifier: Notifier, now: date
             frozen[order.symbol] = "foreign_order"
         elif execution.order_kind(order.client_order_id) != execution.CLOSE_KIND:
             frozen.setdefault(order.symbol, "open_order")
-    mismatches = execution.reconcile_positions(store, broker)
+    # Fills of today's own orders that are not booked yet count as expected (a
+    # resumed run, an intraday exit still working); an earlier session's do not.
+    mismatches = execution.reconcile_positions(store, broker, include_unsettled=True, since=day)
     for item in mismatches:
         frozen[item.symbol] = "unreconciled_position"
     foreign = sorted(symbol for symbol, reason in frozen.items() if reason == "foreign_order")
@@ -468,6 +472,8 @@ def _reconcile_cycle(now: datetime, session: SessionDay, run_id: str,
     book = exposure(lots, closes, account.equity)
     following = broker.calendar(day + timedelta(days=1), now.astimezone(NEW_YORK).date())
     current = not any(item.open <= now for item in following)
+    marks = store.get_state(BENCHMARK_CLOSES_KEY) or {}
+    store.set_state(BENCHMARK_CLOSES_KEY, {**marks, day.isoformat(): closes.get(benchmark)})
     if current:
         store.record_equity(now, day, "close", account, book)
         for change in risk.evaluate(store, account, day, config.risk):
@@ -498,7 +504,8 @@ def _reconcile_cycle(now: datetime, session: SessionDay, run_id: str,
         "status": "pending" if settled.pending else "completed", "session_date": day.isoformat(),
         "opened_lots": len(opened), "closed_lots": len(closed), "unfilled_exits": still_open,
         "pending_orders": list(settled.pending), "problems": list(settled.problems),
-        "mismatches": [to_jsonable(item) for item in mismatches], "stand_in_closes": list(stand_ins),
+        "mismatches": [to_jsonable(item) for item in mismatches],
+        "stand_in_closes": list(stand_ins),
         "equity": account.equity if current else None, "risk_mode": mode.value}
     try:
         first = store.list_runs("close")
@@ -542,15 +549,22 @@ def run_monitor(now: datetime, *, broker: Broker, data: MarketData, store: Store
     bars = data.session_bars(sorted({*held, benchmark}), session, now)
     prices = {symbol: bar.last for symbol, bar in bars.items()}
 
-    # Intraday exits that filled since the last pass become lot changes.
-    execution.settle(day, broker=broker, store=store, official_closes=prices,
-                     benchmark_symbol=benchmark, now=now, only_kinds=execution.INTRADAY_KINDS)
+    def book_intraday_fills() -> None:
+        execution.settle(day, broker=broker, store=store, official_closes=prices,
+                         benchmark_symbol=benchmark, now=now,
+                         only_kinds=execution.INTRADAY_KINDS)
+
+    # Intraday exits that filled since the last pass become lot changes first,
+    # so no lot can be sent to the exit twice.
+    book_intraday_fills()
     lots = store.open_lots()
     store.record_equity(now, day, "intraday", account, exposure(lots, prices, account.equity))
 
     rejected = _find_rejected_orders(broker, store, notifier, now, day)
     exits = _catastrophe_exits(now, session, run["run_id"], lots, prices, mode, broker=broker,
                                store=store, notifier=notifier, config=config)
+    if exits:
+        book_intraday_fills()
     _warn_about_large_moves(data, store, notifier, now, day, held, prices)
     mismatches = execution.reconcile_positions(store, broker, include_unsettled=True, since=day)
     if mismatches:
@@ -679,8 +693,11 @@ def tick(now: datetime, state: dict[str, Any], *, broker: Broker, data: MarketDa
             cycle("monitor", lambda: run_monitor(now, **deps))
         lead = (ex.decision_minutes_before_close if ex.style == "moc"
                 else ex.limit_minutes_before_close)
+        tried = state.get("close_at")
         if (now >= session.close - timedelta(minutes=lead) and not state.get("close_over")
+                and (tried is None or now - tried >= CLOSE_RETRY)
                 and not _completed(store, "close", day)):
+            state["close_at"] = now
             if cycle("close", lambda: run_close(now, **deps)) == "too_late":
                 state["close_over"] = True
     elif session is not None and now >= session.close:

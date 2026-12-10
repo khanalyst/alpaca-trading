@@ -51,7 +51,8 @@ def assumed_costs(config: Config) -> dict[str, float]:
             Group.SECTOR_ETF.value: config.costs.sector_etf, Group.STOCK.value: config.costs.stock}
 
 
-def _realised(store: Store, config: Config) -> tuple[dict[str, list[float]], dict[str, list[float]]]:
+def _realised(store: Store,
+              config: Config) -> tuple[dict[str, list[float]], dict[str, list[float]]]:
     """Realised one-way cost of every filled order, by symbol and by group:
     the slippage against the official close, which is what the backtest's
     cost assumption stands for."""
