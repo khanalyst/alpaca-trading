@@ -1,341 +1,226 @@
-# Alpaca intraday trading agent
+# Paper book
 
-This repository contains a paper-first recorder, bounded research pipeline,
-and deterministic intraday trader for US-listed equities/ETFs and listed OCC
-options through Alpaca. It is not a performance claim or a promise that a
-strategy exists. Crypto, multi-leg options, naked options, and live trading are
-outside the shipped default.
+A daily-bar, long and short paper-trading book for US ETFs and large-cap stocks on an Alpaca **paper** account. It decides once per session, about 16 minutes before the close, sends one net order per symbol, and journals every decision, order, fill and skipped trade.
 
-The checked-in `config.yaml` is the safe paper profile:
+The job of this build is a working, audited trading loop with measured costs. It is not proof of an edge: see [What the evidence says](#what-the-evidence-says).
 
-```yaml
-mode: paper
-broker:
-  paper: true
-  allow_live: false
-  data_feed: iex
-  options_feed: indicative
-strategy:
-  selection_mode: specific
-  variant_id: auto
-  execution_mode: shares
-research:
-  enabled: true
-  require_validated_variant: true
-  paper_trial:
-    enabled: false
+## How a session runs
+
+| New York time | What happens |
+|---|---|
+| During the session, every 5 minutes | Monitor: heartbeat, equity mark, daily-loss and drawdown checks, safety exits for stock lots 15% against their entry, order and position checks |
+| Close minus 16 minutes (15:44) | Close run: reconcile with the broker, build today's provisional bar, evaluate every sleeve, apply the portfolio caps, send market-on-close orders, write the decision packet |
+| Close plus 20 minutes (16:20), then every 5 minutes | Reconcile run: read the fills, book them into lots, mark equity, compare journal and broker positions, write the close packet |
+| After the close packet | Analyst (optional): operator digest, trade review, log triage, observe-only event-risk verdicts |
+
+Early closes are read from the broker calendar and shift every time accordingly.
+
+## The book
+
+Rules are called sleeves. Each sleeve owns its lots, and the broker only ever sees the net position per symbol. The same sleeve and portfolio code runs in the backtest, in the simulator replay and against the broker.
+
+| Sleeve | Side | Instruments | Rule | Status |
+|---|---|---|---|---|
+| `etf_dip_buy` | Long | Index and sector ETFs | RSI(2) below 10 while above the 200-day average; exit on a close above the 5-day average or after 10 sessions | Core |
+| `index_weak_close` | Long | Index ETFs | Close in the bottom fifth of the day's range; exit at the next close | Core |
+| `index_rally_fade` | Short | Index ETFs | RSI(2) above 90 while below the 200-day average; mirror exit | Probationary, quarter size |
+| `stock_dip_buy` | Long | 101 large-cap stocks | Same rule as the ETF dip buy | Probationary, quarter size (1% of equity a name) |
+| `stock_rally_fade`, `stock_xs_reversal` | Short, long/short | Stocks | Built and tested | Switched off: every single-stock short rule tested lost money |
+
+Portfolio limits (fractions of equity, all in `config.yaml`): 10% per ETF position, 4% per long stock and 3% per short stock before the sleeve multiplier, 30% across index ETFs, 15% per stock sector, 60% long, 30% short, 80% gross. Entries that do not fit are skipped with a recorded reason.
+
+Short selling works for ETFs and stocks: whole shares only, shortable and easy-to-borrow names only, separate short caps, and no order ever takes a position through zero.
+
+Risk controls: a 2% daily loss blocks new entries for the session; a 10% drawdown from the equity peak blocks them until you resume; `pause` blocks entries, `kill` blocks every order. Exits keep working in every state except killed. A restart never changes the state.
+
+## What the evidence says
+
+Back-test of the default book, 4 January 2016 to 8 December 2026, daily public data, fills at the close, 2 bps a side for ETFs and 3 bps for stocks:
+
+| Measure | Value |
+|---|---|
+| Annual return | 4.8% |
+| Annual volatility | 5.9% |
+| Sharpe ratio | 0.83 |
+| Worst drawdown | -9.4% |
+| Worst year | 2018, -5.1% |
+| Beta to SPY | 0.22 |
+| Alpha a year | 1.6% (t 1.1) |
+| Trades a year | about 720 |
+| Average gross exposure | 24% |
+
+Read it soberly:
+
+- No sleeve earns a significant return over holding SPY for the same days. The long sleeves are well-timed, low-exposure market beta.
+- The alpha is not distinguishable from zero.
+- The stock list is today's large caps, so the stock numbers carry survivorship bias. On a 2016-vintage list the stock dip buy made 23 bps a trade and lost 7 bps against SPY.
+- The back-test decides and fills on the same closing price. Live, the decision comes 16 minutes earlier. The fidelity report measures that gap.
+
+A year of paper trading cannot prove or disprove an edge of this size. Use the first weeks to check fills, costs and operations.
+
+## Three services, three trust zones
+
+| Service | Holds | Can do |
+|---|---|---|
+| `trader` | Alpaca paper keys | Trade the paper account, write the journal and the outbox |
+| `watchdog` | Alert settings only | Read the heartbeat and alert when the trader is stale, paused or killed |
+| `analyst` (optional) | The model provider's key | Read the outbox read-only, write reports and its own audit log |
+
+The analyst has no broker keys, no journal access and no route to the trader. It cannot place, change or block an order. Every model call (including failures and budget refusals) lands in an append-only, hash-chained audit table with the full prompt, the raw response, the model id, token counts, cost and the linked decision. `python -m book.analyst verify-audit` checks the chain.
+
+What the analyst produces for each session under `reports/<date>/` in its own data directory:
+
+- `digest.md`: account, exposure, orders and fills with slippage, lots opened and closed, every skipped trade with its reason in plain language, then model-written notes.
+- `review.md`: an assessment of each closed trade that separates process from outcome.
+- `triage.md`: warnings and errors grouped by cause, with the operator action.
+- `event_risk.json`: for each entry, whether the model would have vetoed it on the news. Observe only. `event-risk-study` compares vetoed and other trades once enough have closed; blocking is not implemented.
+
+The research registry (`python -m book.analyst hypotheses ...`) holds pre-registered hypotheses and charges each test to a false-discovery budget before it runs.
+
+This build trades paper only. `mode` must be `paper`, the adapter always builds a paper client and checks the endpoint, and no live path exists in the code.
+
+## Getting started
+
+You need Docker with Compose, and a dedicated Alpaca paper account with no other activity and short selling enabled.
+
+Keys stay on the machine that runs the book. No key goes into this repository, a chat or a cloud coding session.
+
+1. Create the secret files on the host:
+
+   ```bash
+   cp deploy/broker.env.example deploy/broker.env
+   ```
+
+   ```bash
+   cp deploy/alerts.env.example deploy/alerts.env
+   ```
+
+   Fill in the paper key pair and at least one alert channel, then restrict the files:
+
+   ```bash
+   chmod 600 deploy/broker.env deploy/alerts.env
+   ```
+
+2. Build the image:
+
+   ```bash
+   docker compose build
+   ```
+
+3. Run the preflight. It sends no order:
+
+   ```bash
+   docker compose run --rm trader python -m book doctor
+   ```
+
+4. During market hours, prove the order path with one share:
+
+   ```bash
+   docker compose run --rm trader python -m book paper-smoke --confirm PAPER --symbol KO
+   ```
+
+5. Before 15:45 New York time, learn whether the account accepts market-on-close orders:
+
+   ```bash
+   docker compose run --rm trader python -m book paper-smoke --confirm PAPER --symbol KO --cls
+   ```
+
+   If it reports a rejection, set `execution.style: limit_near_close` in `config.yaml`. The runner also falls back to a limit order on its own when a close order is refused.
+
+6. Sell the smoke share (run the first smoke command again, or `flatten`), check that the account is flat, then start the service:
+
+   ```bash
+   docker compose up -d
+   ```
+
+7. Send a test alert and look at the state:
+
+   ```bash
+   docker compose exec trader python -m book alert-test
+   ```
+
+   ```bash
+   docker compose exec trader python -m book status
+   ```
+
+8. Optional analyst: put the model provider's key in `deploy/llm.key` (`chmod 600`), set `llm.enabled: true` in `config.yaml`, then:
+
+   ```bash
+   docker compose --profile analyst up -d
+   ```
+
+Without Docker: `pip install -r requirements.lock.txt`, export `ALPACA_SECRETS_FILE=deploy/broker.env`, and run `python -m book serve`.
+
+[OPERATIONS.md](OPERATIONS.md) covers the daily routine, every alert and every recovery step.
+
+## Commands
+
+`python -m book <command>` (inside the container: `docker compose exec trader python -m book <command>`).
+
+| Command | Purpose |
+|---|---|
+| `doctor` | Preflight checks, no orders |
+| `paper-smoke --confirm PAPER [--symbol S] [--cls]` | One-share round trip, or a market-on-close probe |
+| `serve` | The long-running service |
+| `run-close`, `run-reconcile`, `run-monitor` | Single cycles, for debugging |
+| `status [--offline]` | Risk mode, heartbeat, lots, runs, orders, reconciliation |
+| `pause --reason T`, `resume [--ack-drawdown]` | Block and allow new entries |
+| `kill --reason T`, `unkill` | Block every order; leave that state for paused |
+| `flatten --confirm PAPER` | Close every lot with market orders (pauses first) |
+| `adopt --symbol S [--confirm PAPER]` | Show, then clear, a journal position the broker does not have |
+| `alert-test` | Test every alert channel |
+| `backtest --start D --end D [--cost-multiplier X]` | Back-test the configured book on public daily data |
+| `replay --start D --end D` | Run the live cycles over history in the simulator |
+| `report fidelity\|performance\|evaluate\|costs [--out F]` | Reports from the journal |
+
+Analyst: `python -m book.analyst serve | run --date D [--job J] [--force] | verify-audit | budget | event-risk-study | hypotheses ...`.
+
+## How the book is scored
+
+1. **Execution fidelity, after 20 sessions** (`report fidelity`): every scheduled run completed, no unreconciled position at any close, median realised cost within twice the assumption, fewer than 2% of orders rejected, and slippage against both the decision price and the official close.
+2. **Performance, once at 6 months and once at 12 months** (`report evaluate`): a one-sided test of annualised alpha over SPY (Newey-West), at 1% and 4% significance. The start date is fixed at the first completed close run. The command refuses before the due date and computes each verdict exactly once.
+3. **Costs** (`report costs`): measured one-way cost per symbol and group against the assumptions in `config.yaml`.
+
+`report performance` is available at any time and prints per-sleeve results against the benchmark, with the warning that a few months cannot separate skill from luck.
+
+## Configuration
+
+`config.yaml` holds everything that is not a secret: the universe (`universe/stocks.csv` for the stock list), the sleeves with the evidence behind each, position sizes and caps, risk limits, execution timing, data feeds, cost assumptions, the evaluation rule and the analyst settings. Unknown keys and wrong types stop the program at start.
+
+Free-plan data works: completed bars come from the consolidated feed with its 15-minute delay, and the last minutes and quotes come from IEX.
+
+## Repository layout
+
+```
+book/              the package
+  models.py, interfaces.py, config.py   shared types, protocols, configuration
+  indicators.py, universe.py, sleeves/  signals and rules
+  portfolio.py                          sizing, caps, netting, fill attribution
+  backtest.py, stats.py, public_data.py research
+  alpaca.py, sim.py                     broker adapter and simulator
+  store.py                              SQLite journal
+  execution.py, risk.py, runner.py      orders, risk state, the daily cycles
+  outbox.py, costs.py, report.py        packets, cost measurement, reports
+  alerts.py, watchdog.py, cli.py        alerting and the command line
+  analyst/                              the model-backed analyst service
+config.yaml, universe/stocks.csv
+compose.yaml, Dockerfile, deploy/       deployment and secret templates
+tests/                                  hermetic test suite
 ```
 
-The default runtime therefore uses shares and the configured equity universe.
-The `indicative` options feed is a placeholder and is not executable. An
-explicit options lane requires its own feed entitlement, configuration review,
-and proof boundary.
-
-## Read next
-
-- [SETUP.md](SETUP.md): install the paper deployment from an empty Ubuntu VM.
-- [OPERATIONS.md](OPERATIONS.md): routine operation, pause/resume, backup, and
-  recovery.
-- [ARCHITECTURE.md](ARCHITECTURE.md): component boundaries and data flow.
-- [AZURE_DEPLOYMENT.md](AZURE_DEPLOYMENT.md): durable Azure storage and
-  network setup before following `SETUP.md`.
-- [deploy/README.md](deploy/README.md): Compose topology and deployment/update
-  procedure.
-- [research/README.md](research/README.md): research inputs and gates.
-- [docs/README.md](docs/README.md): the maintained documentation catalogue.
-- [docs/paper-shadow-trials.md](docs/paper-shadow-trials.md): the opt-in,
-  non-authorizing paper-incumbent trial.
-
-## Runtime topology
-
-`compose.yaml` defines the supported Compose deployment:
-
-| Service | Role | Broker authority |
-| --- | --- | --- |
-| `recorder` | Records Alpaca bars, quotes, and optional option observations into the session-partitioned corpus. | Market-data access only |
-| `shadow` | Runs broker-free incremental shadow evaluation and writes its isolated WAL. | None |
-| `research` | Runs the scheduled factory/replay and shadow-ingestion work. | None |
-| `trader` | Supervises one paper trading child, reconciles broker state, and enforces risk and edge gates. | Paper orders after all gates pass |
-| `watchdog` | Recovers stale exposure by canceling protective orders and flattening; it never enters. | Flatten/cancel only |
-| `dashboard` | Serves read-only health and reports on localhost. | None |
-
-Workload containers run without Linux capabilities and with a read-only root
-filesystem. Durable Compose volumes hold runtime state, research cache/results,
-and the shadow WAL. `shadow-init` is a short-lived, credential-free ownership
-initializer for that WAL.
-
-`recorder`, `shadow`, and `research` cannot place broker orders. They are also
-part of the source-gated research/shadow proof pipeline: historical or offline
-replay is diagnostic, while complete forward observations and matching source,
-calendar, cohort, deployment, and identity evidence are required before the
-normal validated-edge path can resolve an edge for the trader. In the shipped
-config, `research.enabled` and `require_validated_variant` are true and the
-paper trial is disabled, so that normal path waits for a matching validated
-edge. An explicitly enabled `research.paper_trial` is a separate
-non-EdgeLedger incumbent path; it still requires its frozen trial identity,
-account binding, and flat-book controls described below. No strategy result is
-implied by this repository or by an idle/healthy process.
-
-The recorder preserves observation provenance and exact Alpaca calendar
-metadata. Historical backfill is diagnostic and cannot be relabeled as
-forward-observed evidence. Missing or stale source/calendar data fails closed
-at authorizing boundaries. The recorder and shadow services do not modify the
-broker account.
-
-## Safety boundaries
-
-- Paper mode is enforced by configuration and Compose environment. Live mode
-  is not an unattended deployment path; keep `broker.allow_live: false` and
-  `ALPACA_LIVE_ENABLE=false`.
-- Runtime orders are day-only and subject to the exact calendar, fresh market
-  data, spread/liquidity, position, gross-exposure, open-risk, and daily-loss
-  checks. The trader reconciles broker truth on startup and shutdown.
-- Equity protection uses broker-side brackets. The current adapter uses a
-  software stop plus a broker-side take-profit for long options; the watchdog
-  is a flatten-only backstop.
-- The research LLM proposes structured rule parameters when the factory reaches
-  discovery, tuning, or replacement. The fixed paper trial requires the runtime
-  LLM to be disabled. Its selected rule makes entry decisions deterministically.
-  An optional LLM veto is available in other eligible paper configurations.
-- A deployment identity is propagated through the Compose services. The update
-  helper refuses a dirty checkout, a mismatched declared commit, an active
-  systemd trader, or a failed recorder probe/check. Do not bypass those checks
-  to force a rollout.
-
-## Persisted pause and trial gates
-
-`operator_pause` is a durable field in the mode-scoped runtime state. The
-supervisor stays alive with a paused status while it is true, but does not
-launch the trader child; a restart does not clear it and there is no automatic
-resume. Operator action, safety/reconciliation failures, and the normal
-SIGTERM/SIGINT shutdown path can set the pause, so a routine stop/restart or
-deployment may require the same explicit flat-only resume check.
-
-Use the read-only deployment inspection before any operator control:
+Run the tests with:
 
 ```bash
-docker compose run --rm --no-deps trader python main.py inspect-deployment
+python -m pytest tests -q -p no:cacheprovider
 ```
 
-To clear a pause, `main.py resume` performs a fresh authenticated preflight,
-reconciles the local journal and broker, requires no broker positions or
-non-terminal broker orders, confirms the persisted account fingerprint, writes
-an authorization audit, and only then sets `operator_pause` to `false`. It
-does not submit, cancel, or flatten orders. If any check fails, the pause stays
-set.
+## Known limits
 
-```bash
-docker compose run --rm --no-deps trader python main.py resume
-```
+- Alpaca's paper simulator fills close orders at the quote a few seconds before the close, fills partially at random about one time in ten, and ignores dividends, borrow fees and corporate actions. A split in a held name shows up as a price jump and a warning.
+- Market-on-close support on a given account is unconfirmed until the `--cls` smoke test runs.
+- There is no earnings calendar. The event-gap filter and the observe-only analyst verdicts are the only event awareness.
+- One trader process per account. Do not run `serve` and the single-cycle commands at the same moment.
 
-The optional `research.paper_trial` is disabled in `config.yaml`. When an
-operator explicitly enables it, the runtime freezes the configured trial ID,
-catalog variant, incumbent/policy/spec/code/cohort identities, and shadow
-cohort mode. Those identities must match the persisted state; an active
-identity/configuration mismatch refuses entry and research refresh. Initial
-activation also requires a broker-account-bound, reconciled flat book. Trial
-metadata such as `state: running` or a completed report does not clear
-`operator_pause`, authorize a normal edge, or override account/risk gates.
-Do not edit the trial identity or delete runtime state to get around a block;
-use the audited operator procedure in
-[docs/paper-shadow-trials.md](docs/paper-shadow-trials.md).
+## History
 
-## Quick start
-
-The complete sequence, credentials, and provider-secret setup are in
-[SETUP.md](SETUP.md). The minimum Compose flow after those prerequisites are
-complete starts with a data-only bootstrap:
-
-```bash
-cd /opt/alpaca-agent-trading
-export ALPACA_AGENT_SECRET_FILE=/etc/alpaca-agent-trading/agent.env
-export ALPACA_RESEARCH_LLM_SECRET_FILE=/etc/alpaca-agent-trading/research-llm.env
-test -z "$(git status --porcelain=v1 --untracked-files=all)"
-export ALPACA_DEPLOYMENT_COMMIT="$(git rev-parse --verify 'HEAD^{commit}')"
-
-docker compose config --quiet
-docker compose build
-docker compose run --rm --no-deps trader python main.py check --offline
-docker compose up -d recorder research shadow dashboard
-docker compose ps
-docker compose logs --tail=100 recorder research shadow dashboard
-```
-
-The separate research provider file is required by the Compose configuration;
-it must contain only the key for the provider selected in `config.yaml`.
-Never put provider or Alpaca credentials in the repository. The checkout must
-be reviewed and clean before building. Export the full `HEAD` commit before the
-build and preserve the same `ALPACA_DEPLOYMENT_COMMIT` for every Compose
-command and restart; an omitted/unknown or mismatched identity can block
-session acceptance and cross-service parity.
-
-The initial authenticated check is intentionally run against the data-only
-bootstrap:
-
-```bash
-docker compose run --rm --no-deps trader python main.py check
-```
-
-`check --offline` validates local configuration only. The default `check`
-queries the configured paper account, clock, calendar, and feeds; it is the
-broker-facing preflight. On a fresh default install it normally exits nonzero
-with `edge_required` and `edge_ready: false` because no validated edge exists
-yet. That is an expected readiness refusal, not a successful check: leave
-`trader` and `watchdog` stopped while recorder/research/shadow collect and
-produce the source-gated proof evidence. Do not bypass the refusal or label it
-as deployment success.
-
-After an authenticated check succeeds with a resolved edge and the account,
-state, and identity gates are satisfied, start only the order-capable services:
-
-```bash
-docker compose up -d trader watchdog
-docker compose ps
-docker compose run --rm --no-deps trader python main.py inspect-deployment
-```
-
-`inspect-deployment` is a read-only paused-and-flat proof. A fresh or running
-runtime may return nonzero because it is not yet explicitly paused and flat;
-that result describes eligibility for this inspection, not a Docker/startup
-failure. Use `status` for an operational projection.
-
-For a deliberate one-share paper connectivity smoke test, stop the trader
-first and use the explicit confirmation. The account must start flat with no
-open orders; the command buys one equity share, closes it, and verifies the
-broker is flat:
-
-```bash
-docker compose stop trader watchdog
-docker compose run --rm --no-deps trader \
-  python main.py paper-smoke --symbol SPY --confirm PAPER
-docker compose up -d trader watchdog
-```
-
-If the trader had been running before the smoke test, its normal stop may have
-persisted `operator_pause=true`. Inspect the state after restarting and use the
-flat-only `resume` command above only when the intended paper account is flat.
-
-If a smoke test is interrupted, inspect the returned result and reconcile the
-paper account before using the flatten command:
-
-```bash
-docker compose run --rm --no-deps trader python main.py flatten --reason paper-smoke-recovery
-```
-
-`flatten` is an order-affecting command; use it only after confirming the
-target is the intended paper runtime.
-
-## Data and research operations
-
-The recorder's supported one-shot checks are:
-
-```bash
-docker compose run --rm --no-deps recorder \
-  python deploy/recorder.py --out runtime/research/recorded --probe
-docker compose run --rm --no-deps recorder \
-  python deploy/recorder.py --out runtime/research/recorded --audit
-```
-
-`--probe` checks recent configured market-data access without appending corpus
-rows. `--audit` validates the full corpus and duplicate keys. Backfill is
-explicitly historical:
-
-```bash
-docker compose run --rm --no-deps recorder \
-  python deploy/backfill.py --out runtime/research/recorded --days 180
-```
-
-Add `--quotes` only when the larger historical quote dataset is required. The
-backfill tool records historical provenance; it does not satisfy forward
-shadow or paper authorization. The scheduler is already a long-running Compose
-service; inspect its existing process rather than starting a duplicate:
-
-```bash
-docker compose logs --tail=100 research
-```
-
-For a bounded shadow repair, stop the existing writer first. Set the container
-paths to the values in `docker compose config` for this deployment; the values
-below are only the shipped defaults and must be changed when
-`ALPACA_RECORDER_CORPUS_ROOT` or the deployment’s shadow command paths differ:
-
-```bash
-SHADOW_CORPUS=/app/runtime/research/recorded/market.csv
-SHADOW_EDGE_DB=/app/runtime/research/edge_lab.sqlite3
-SHADOW_DB=/app/shadow/shadow.sqlite3
-SHADOW_HEALTH=/app/shadow/health.json
-SHADOW_ACCEPTANCE=/app/shadow/session-acceptance
-
-docker compose stop shadow
-shadow_status=0
-docker compose run --rm --no-deps shadow \
-  python deploy/shadow.py --config /app/config.yaml \
-  --corpus "$SHADOW_CORPUS" \
-  --edge-db "$SHADOW_EDGE_DB" \
-  --shadow-db "$SHADOW_DB" \
-  --health-file "$SHADOW_HEALTH" \
-  --acceptance-root "$SHADOW_ACCEPTANCE" --once || shadow_status=$?
-docker compose start shadow
-test "$shadow_status" -eq 0
-```
-
-The shadow cycle has no broker-order authority, but it supplies source evidence
-to the proof pipeline. A quarantine or identity mismatch must be repaired at
-the source and replayed; it is not an instruction to skip a session or rebind
-an identity.
-
-## Updating a VM deployment
-
-Use the repository helper on the Linux VM after reviewing and backing up the
-durable runtime state. It requires a clean checkout and the exact secret path:
-
-```bash
-cd /opt/alpaca-agent-trading
-git pull --ff-only
-export ALPACA_AGENT_SECRET_FILE=/etc/alpaca-agent-trading/agent.env
-export ALPACA_RESEARCH_LLM_SECRET_FILE=/etc/alpaca-agent-trading/research-llm.env
-deploy/update-compose.sh
-```
-
-`deploy/update-compose.sh` verifies Linux, the checkout commit and cleanliness,
-Compose availability, and the absence of an active `alpaca-trader.service`.
-It validates Compose, builds the trader image, runs the recorder probe, runs
-`main.py check`, starts the stack without rebuilding, checks the running trader,
-and prints Compose status. It refuses a configured
-`ALPACA_DEPLOYMENT_COMMIT` that disagrees with `HEAD`. A failed probe or check
-must be diagnosed; unlike the data-only bootstrap, a missing validated edge
-makes this helper fail and abort the update. Do not bypass the helper, label
-that refusal as success, or resume a paused runtime merely to complete
-deployment.
-
-For the systemd alternative, use the units under `deploy/` instead of running
-the Compose trader at the same time. The trader supervisor and watchdog share
-the same persisted pause and broker-reconciliation rules.
-
-## Local verification
-
-These are commands, not a claim about a fixed result set:
-The optional `.venv` setup is documented in [SETUP.md](SETUP.md); Compose
-containers remain the VM runtime path.
-
-```bash
-./.venv/bin/python main.py --help
-./.venv/bin/python main.py check --offline
-./.venv/bin/python deploy/test_suite.py --list
-./.venv/bin/python deploy/test_suite.py --shard edge
-./.venv/bin/python deploy/test_suite.py --shard factory
-./.venv/bin/python deploy/test_suite.py --shard research
-./.venv/bin/python deploy/test_suite.py --shard runtime
-./.venv/bin/python -m compileall -q agent deploy main.py research.py
-docker compose config --quiet
-```
-
-Use either all four disjoint shards above or the complete unittest suite:
-
-```bash
-./.venv/bin/python -m unittest discover -v
-```
-
-Use the source and runtime reports as the authority for current behavior; do
-not infer readiness, edge quality, or deployment health from a historical
-README statement.
+This repository previously held an intraday rule system with a research factory. Its last commit is `98569a3`. The pre-registered evaluation of 29 October in that system can only be run from a checkout of commit `4d82354` with that system's recorded data.
