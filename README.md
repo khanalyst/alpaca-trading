@@ -10,7 +10,7 @@ The job of this build is a working, audited trading loop with measured costs. It
 |---|---|
 | During the session, every 5 minutes | Monitor: heartbeat, equity mark, daily-loss and drawdown checks, safety exits for stock lots 15% against their entry, order and position checks |
 | Close minus 16 minutes (15:44) | Close run: reconcile with the broker, build today's provisional bar, evaluate every sleeve, apply the portfolio caps, send market-on-close orders, write the decision packet |
-| Close plus 20 minutes (16:20), then every 5 minutes | Reconcile run: read the fills, book them into lots, mark equity, compare journal and broker positions, write the close packet |
+| Close plus 20 minutes (16:20), then every 5 minutes | Reconcile run: read the fills, book them into lots, mark equity, compare journal and broker positions, and once no order is still working, write the close packet |
 | After the close packet | Analyst (optional): operator digest, trade review, log triage, observe-only event-risk verdicts |
 
 Early closes are read from the broker calendar and shift every time accordingly.
@@ -95,16 +95,28 @@ Keys stay on the machine that runs the book. No key goes into this repository, a
    cp deploy/alerts.env.example deploy/alerts.env
    ```
 
-   Fill in the paper key pair and at least one alert channel, then restrict the files:
+   Fill in the paper key pair and at least one alert channel, then restrict the files. Compose reads `alerts.env` on the host, so only you need it:
 
    ```bash
-   chmod 600 deploy/broker.env deploy/alerts.env
+   chmod 600 deploy/alerts.env
    ```
 
-2. Build the image:
+   Compose mounts `broker.env` into the trader as it is on the host, with the host file's owner and mode, and the trader runs as user and group 10001. Give that group read access and nobody else:
 
    ```bash
-   docker compose build
+   sudo chgrp 10001 deploy/broker.env
+   ```
+
+   ```bash
+   chmod 640 deploy/broker.env
+   ```
+
+   If the trader still cannot read it, `doctor` (step 3) says so.
+
+2. Build the image, stamped with the commit so that every run in the journal records the code it ran:
+
+   ```bash
+   BOOK_BUILD_COMMIT=$(git rev-parse --short HEAD) docker compose build
    ```
 
 3. Run the preflight. It sends no order:
@@ -127,7 +139,7 @@ Keys stay on the machine that runs the book. No key goes into this repository, a
 
    If it reports a rejection, set `execution.style: limit_near_close` in `config.yaml`. The runner also falls back to a limit order on its own when the account refuses the close order type itself.
 
-6. Sell the smoke share (run the first smoke command again, or `flatten`), check that the account is flat, then start the service:
+6. Sell the smoke share by running the first smoke command again: it sells the share the close probe left and ends flat. (`flatten` also sells it, but it pauses the book first; after it, run `docker compose run --rm trader python -m book resume`, or the service never enters a trade.) Check with `status` that the account is flat and the mode is `running`, then start the service:
 
    ```bash
    docker compose up -d
@@ -143,7 +155,7 @@ Keys stay on the machine that runs the book. No key goes into this repository, a
    docker compose exec trader python -m book status
    ```
 
-8. Optional analyst: put the model provider's key in `deploy/llm.key` (`chmod 600`), set `llm.enabled: true` in `config.yaml`, then:
+8. Optional analyst: put the model provider's key in `deploy/llm.key`, give it the same access as `broker.env` (`sudo chgrp 10001 deploy/llm.key`, then `chmod 640 deploy/llm.key`), set `llm.enabled: true` in `config.yaml`, then:
 
    ```bash
    docker compose --profile analyst up -d
@@ -178,7 +190,7 @@ Analyst: `python -m book.analyst serve | run --date D [--job J] [--force] | veri
 ## How the book is scored
 
 1. **Execution fidelity, after 20 sessions** (`report fidelity`): every scheduled run completed, no unreconciled position at any close, median realised cost within twice the assumption, fewer than 2% of orders rejected, and slippage against both the decision price and the official close.
-2. **Performance, once at 6 months and once at 12 months** (`report evaluate`): a one-sided test of annualised alpha over SPY (Newey-West), at 1% and 4% significance. The start date is fixed at the first completed close run. The command refuses before the due date, waits until a session on or after the due date is reconciled, and then computes each verdict exactly once.
+2. **Performance, once at 6 months and once at 12 months** (`report evaluate`): a one-sided test of annualised alpha over SPY (Newey-West), at 1% and 4% significance. The start date is fixed at the first completed close run. The command refuses before the due date, waits until a session on or after the due date is reconciled, and then computes each verdict exactly once. A horizon with fewer than 60 paired daily returns is stored as INCONCLUSIVE, never as a pass.
 3. **Costs** (`report costs`): measured one-way cost per symbol and group against the assumptions in `config.yaml`.
 
 `report performance` is available at any time and prints per-sleeve results against the benchmark, with the warning that a few months cannot separate skill from luck.
@@ -219,8 +231,8 @@ python -m pytest tests -q -p no:cacheprovider
 - Alpaca's paper simulator fills close orders at the quote a few seconds before the close, fills partially at random about one time in ten, and ignores dividends, borrow fees and corporate actions. A split in a held name shows up as a price jump and a warning.
 - Market-on-close support on a given account is unconfirmed until the `--cls` smoke test runs.
 - There is no earnings calendar. The event-gap filter and the observe-only analyst verdicts are the only event awareness.
-- One trader process per account. A lock file (`<runtime>/trader.lock`) stops `serve` and a manual cycle, `flatten`, `adopt` or `paper-smoke` from working on the journal at the same moment: the second one exits with an error, and the service simply tries again later.
-- The back-test applies the minimum-price and dollar-volume filters to split- and dividend-adjusted prices, so a stock that split later can be refused on days when it traded above the floor.
+- One trader process per account. A lock file (`<runtime>/trader.lock`) stops `serve` and a manual cycle, `flatten`, `adopt` or `paper-smoke` from working on the journal at the same moment: the second one exits with an error, and the service tries again later: the close run every minute (with one critical alert, because the window is short), the start-up catch-up every five minutes.
+- The back-test applies the minimum-price and dollar-volume filters to the prices a share actually traded at, rebuilt from the data source's split events, so a stock that split later is no longer refused on days when it traded above the floor. Dividends still scale the prices the indicators read, as intended. The rebuild trusts the source's split list, which also records some spin-offs as fractional splits, and a replay assumes today's split factor is yesterday's, so on the day a split takes effect its price floor reads the pre-split price.
 
 ## History
 

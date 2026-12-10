@@ -339,8 +339,8 @@ def paper_smoke(args: argparse.Namespace, ctx: Context) -> int:
         ctx.store.log_event("warning", "paper_smoke",
                             f"The account refused a market-on-close order: {exc.reason}")
         print(f"The account REFUSED the market-on-close order: {exc.reason}")
-        print("Set execution.style to limit_near_close, or leave it: the close run falls back "
-              "to marketable limit orders by itself.")
+        print("Set execution.style to limit_near_close in config.yaml before starting the "
+              "service.")
         return 0
     ctx.store.set_state(SMOKE_CLS_KEY, {**answer, "accepted": True, "status": order.status})
     ctx.store.log_event("info", "paper_smoke",
@@ -572,8 +572,9 @@ def report_command(args: argparse.Namespace, ctx: Context) -> int:
             result = report.fidelity(store, config, [date.fromisoformat(day) for day in
                                                      report.journal_sessions(store)])
             result["markdown"] += ("\n\nThe broker calendar was not consulted: the sessions are "
-                                   "those the journal knows of, so a session missed entirely "
-                                   "does not show.")
+                                   "those the journal knows of, including the calendar sessions "
+                                   "the reconcile runs recorded, so only a session missed "
+                                   "after the last reconcile does not show.")
         else:
             settled = timedelta(minutes=config.execution.reconcile_minutes_after_close) + (
                 runner.RECONCILE_GIVE_UP)

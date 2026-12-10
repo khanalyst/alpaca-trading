@@ -93,6 +93,15 @@ class _Credentials:
         return "<alpaca credentials>"
 
 
+def _unreadable(variable: str) -> str:
+    """The message for a secret file this process may not read.  Docker
+    Compose mounts a file secret with the host file's owner and mode, so the
+    container's user (uid 10001) needs read access on the host file."""
+    return (f"cannot read {variable}: permission denied for user id {os.getuid()}. Give that "
+            "user read access to the host file, for example `sudo chgrp 10001 <file>` and "
+            "`chmod 640 <file>` (README, Getting started, step 1)")
+
+
 def load_credentials(env: Mapping[str, str] = os.environ) -> tuple[str, str]:
     """Return (key, secret) from ``ALPACA_API_KEY`` / ``ALPACA_SECRET_KEY`` or
     from the dotenv-style file named by ``ALPACA_SECRETS_FILE``.  The values
@@ -103,6 +112,8 @@ def load_credentials(env: Mapping[str, str] = os.environ) -> tuple[str, str]:
     if path and not all(found.values()):
         try:
             lines = Path(path).read_text(encoding="utf-8").splitlines()
+        except PermissionError as exc:
+            raise CredentialsError(_unreadable("ALPACA_SECRETS_FILE")) from exc
         except OSError as exc:
             raise CredentialsError("cannot read ALPACA_SECRETS_FILE") from exc
         for line in lines:

@@ -9,7 +9,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from book.stats import (LordPlusPlus, block_bootstrap_ci, cluster_t, newey_west_alpha,
+from book.stats import (LordPlusPlus, cluster_t, newey_west_alpha,
                         sign_flip_pvalue)
 
 
@@ -125,33 +125,6 @@ def test_sign_flip_pvalue_is_one_sided_reproducible_and_never_zero():
     assert sign_flip_pvalue([1.0, -0.5, 2.0], seed=7) == sign_flip_pvalue([1.0, -0.5, 2.0],
                                                                          seed=7)
     assert math.isnan(sign_flip_pvalue([]))
-
-
-def test_block_bootstrap_ci_brackets_the_mean_with_the_expected_width():
-    rng = np.random.default_rng(5)
-    data = rng.normal(0.001, 0.01, 1000)
-    mean, lower, upper = block_bootstrap_ci(data, block=5, n=2000, seed=1)
-    assert mean == pytest.approx(data.mean())
-    assert lower < mean < upper
-    # For independent draws the interval is close to +/- 1.96 standard errors.
-    assert upper - lower == pytest.approx(2 * 1.96 * 0.01 / math.sqrt(1000), rel=0.2)
-    assert block_bootstrap_ci(data, seed=3) == block_bootstrap_ci(data, seed=3)
-
-
-def test_block_bootstrap_ci_widens_for_positively_autocorrelated_returns():
-    rng = np.random.default_rng(6)
-    noise = rng.normal(0, 0.01, 2000)
-    sticky = np.convolve(noise, np.ones(5) / math.sqrt(5), mode="valid")   # same variance
-    _, low_1, high_1 = block_bootstrap_ci(sticky, block=1, n=1000)
-    _, low_10, high_10 = block_bootstrap_ci(sticky, block=10, n=1000)
-    assert high_10 - low_10 > 1.5 * (high_1 - low_1)
-
-
-def test_block_bootstrap_ci_edge_cases():
-    assert block_bootstrap_ci([0.01] * 7) == pytest.approx((0.01, 0.01, 0.01))
-    assert all(math.isnan(value) for value in block_bootstrap_ci([]))
-    mean, lower, upper = block_bootstrap_ci([0.0, 1.0], block=5, n=200)
-    assert 0.0 <= lower <= mean <= upper <= 1.0
 
 
 # --------------------------------------------------------------------------

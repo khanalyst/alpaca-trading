@@ -23,11 +23,14 @@ Nothing else differs: the replay does not run the monitor, so no catastrophe
 exit is sent (the backtest has none either), and the simulator marks every
 asset tradable, shortable and easy to borrow, as the backtest assumes.
 
-The real-data check reads the cached public daily bars when the two folders
-below exist and is skipped otherwise.  It never downloads anything.  It uses
-every ETF of the repository ``config.yaml`` that has data and, to keep the
-run near a minute, the first ``BOOK_E2E_STOCKS`` stocks (default 6); set that
-variable to a large number to replay the whole universe.
+The real-data check reads cached public daily bars from the folder named by
+the environment variable ``BOOK_E2E_CACHE`` (files ``<SYMBOL>.json`` as
+``book.public_data.load_daily`` writes them) and is skipped, with the reason,
+when the variable is unset or the folder lacks the benchmark.  It never
+downloads anything.  It uses every ETF of the repository ``config.yaml`` that
+has data and, to keep the run near a minute, the first ``BOOK_E2E_STOCKS``
+stocks (default 6); set that variable to a large number to replay the whole
+universe.  The synthetic-data check always runs.
 """
 
 from __future__ import annotations
@@ -47,8 +50,7 @@ from book.store import Store
 from tests.test_execution import make_config, random_bars
 
 REPOSITORY = Path(__file__).resolve().parents[1]
-ETF_DATA = Path("/tmp/claude-0/s/974556571402/scratchpad/work/px")
-STOCK_DATA = Path("/tmp/claude-0/s/974556571402/scratchpad/research/px")
+CACHE_VARIABLE = "BOOK_E2E_CACHE"
 TWO_YEARS = 505                                  # sessions
 
 
@@ -113,16 +115,21 @@ def cached_bars(folder: Path, symbols) -> dict[str, pd.DataFrame]:
             for symbol in symbols if (folder / f"{symbol}.json").exists()}
 
 
-@pytest.mark.skipif(not (ETF_DATA.is_dir() and STOCK_DATA.is_dir()),
-                    reason="the cached public daily data is not on this machine")
 def test_replay_matches_the_backtest_on_real_data_with_the_repository_config(tmp_path):
     config = load_config(REPOSITORY / "config.yaml")
     universe = config.universe
-    stock_limit = int(os.environ.get("BOOK_E2E_STOCKS", "6"))
-    bars = cached_bars(ETF_DATA, [*universe.index_etfs, *universe.sector_etfs])
-    stocks = cached_bars(STOCK_DATA, sorted(universe.stocks))
-    bars.update({symbol: stocks[symbol] for symbol in sorted(stocks)[:stock_limit]})
     benchmark = config.evaluation.benchmark
+    folder = os.environ.get(CACHE_VARIABLE, "")
+    if not folder:
+        pytest.skip(f"{CACHE_VARIABLE} is not set; point it at a folder of cached "
+                    "public daily bars to run the real-data check")
+    cache = Path(folder)
+    if not (cache / f"{benchmark}.json").is_file():
+        pytest.skip(f"{CACHE_VARIABLE}={cache} has no {benchmark}.json for the benchmark")
+    stock_limit = int(os.environ.get("BOOK_E2E_STOCKS", "6"))
+    bars = cached_bars(cache, [*universe.index_etfs, *universe.sector_etfs])
+    stocks = cached_bars(cache, sorted(universe.stocks))
+    bars.update({symbol: stocks[symbol] for symbol in sorted(stocks)[:stock_limit]})
     if benchmark not in bars or len(bars[benchmark]) < TWO_YEARS + 300:
         pytest.skip("the cached data does not cover two years after the indicator history")
     # The repository configuration, restricted to the symbols that have data.

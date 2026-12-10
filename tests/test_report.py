@@ -11,7 +11,7 @@ import pytest
 
 from book import costs, report, runner
 from book.alpaca import BrokerRejected
-from book.models import UTC, Exposure
+from book.models import UTC, AccountSnapshot, Exposure
 from book.sim import SimBroker
 from book.store import Store
 from tests.test_execution import Env, make_config, random_bars, scenario_bars, scenario_days
@@ -298,8 +298,25 @@ def test_a_verdict_without_enough_data_is_still_final(tmp_path):
     verdict = result["horizons"][0]
     assert (verdict["status"], verdict["passed"], verdict["p_value"], verdict["sessions"]) == (
         "decided", False, None, 0)
-    assert "NOT PASSED" in result["markdown"]
+    assert verdict["inconclusive"] and "INCONCLUSIVE" in result["markdown"]
     env.store.close()
+
+
+def test_a_horizon_with_a_handful_of_returns_is_inconclusive_not_a_pass(tmp_path):
+    config = make_config(tmp_path)
+    with Store(tmp_path / "rt") as store:
+        store.set_state(report.EVALUATION_START_KEY, "2026-01-05")
+        equity = {"2026-06-29": 100_000.0, "2026-06-30": 100_900.0, "2026-07-01": 101_600.0,
+                  "2026-07-02": 102_500.0}
+        for day, value in equity.items():
+            store.record_equity(datetime(2026, 7, 3, tzinfo=UTC), date.fromisoformat(day), "close",
+                                AccountSnapshot(value, value, value, value), Exposure(0.0, 0.0))
+        store.set_state(report.BENCHMARK_CLOSES_KEY, {
+            "2026-06-29": 600.0, "2026-06-30": 601.0, "2026-07-01": 600.5, "2026-07-02": 602.0})
+        _reconciled(store, date(2026, 7, 6))
+        verdict = report.evaluate(store, config, date(2026, 7, 10))["horizons"][0]
+        assert (verdict["sessions"], verdict["inconclusive"], verdict["passed"],
+                verdict["t_alpha"]) == (3, True, False, None)
 
 
 # --------------------------------------------------------------------------

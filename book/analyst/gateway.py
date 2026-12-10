@@ -119,6 +119,15 @@ def _judge(stop: str, text: str, validate: Callable[[Any], Any] | None,
     return "ok", None, data
 
 
+def _raw_of(source: Any) -> Any:
+    """The ``raw`` payload of a provider result or error, or None when reading
+    it fails: a provider's attribute must not stop the call being audited."""
+    try:
+        return getattr(source, "raw", None)
+    except Exception:   # noqa: BLE001 - any failure only loses the payload
+        return None
+
+
 def _json_safe(value: Any) -> Any:
     """``value`` when the audit log can store it as JSON, else its ``repr``
     under a marker key, so an odd provider payload never costs the audit row."""
@@ -211,14 +220,14 @@ class LLMGateway:
             except TimeoutError as exc:
                 status, error = "timeout", _describe(exc)
             except Exception as exc:   # noqa: BLE001 - every provider failure becomes an audit row
-                status, error, raw = "error", _describe(exc), getattr(exc, "raw", None)
+                status, error, raw = "error", _describe(exc), _raw_of(exc)
             latency_ms = round((self._timer() - started) * 1000)
 
             # From here on nothing may raise on what the provider sent: the call is
             # spent, so whatever happens it leaves exactly one audit row.
             try:
                 if result is not None:
-                    raw = getattr(result, "raw", None)
+                    raw = _raw_of(result)
                     try:
                         model = None if result.model is None else storable(str(result.model))
                         text = storable(result.text)

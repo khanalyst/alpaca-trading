@@ -96,3 +96,43 @@ def test_nan_close_is_refused():
     bars.iloc[-1, bars.columns.get_loc("close")] = np.nan
     assert entry_eligibility(_instrument(), bars, Side.LONG, FILTERS,
                              require_easy_to_borrow=True) == "below_min_price"
+
+
+def _research_bars(close: float, raw_close: float, split_factor: float,
+                   volume: float) -> pd.DataFrame:
+    """Public research bars: adjusted prices plus the traded price columns."""
+    bars = _bars(close=close, volume=volume)
+    bars["raw_close"] = raw_close
+    bars["split_factor"] = split_factor
+    return bars
+
+
+def test_price_floor_reads_the_traded_price_when_the_frame_has_it():
+    # Adjusted 5, traded 50 (a 10 for 1 split came later): eligible.
+    bars = _research_bars(close=5.0, raw_close=50.0, split_factor=10.0, volume=1e6)
+    assert entry_eligibility(_instrument(), bars, Side.LONG, FILTERS,
+                             require_easy_to_borrow=True) is None
+    # The same adjusted price without the column is refused, as before.
+    plain = bars[["open", "high", "low", "close", "volume"]]
+    assert entry_eligibility(_instrument(), plain, Side.LONG, FILTERS,
+                             require_easy_to_borrow=True) == "below_min_price"
+    # A reverse split later can put the traded price under the floor.
+    reverse = _research_bars(close=40.0, raw_close=5.0, split_factor=0.125, volume=1e6)
+    assert entry_eligibility(_instrument(), reverse, Side.LONG, FILTERS,
+                             require_easy_to_borrow=True) == "below_min_price"
+
+
+def test_dollar_volume_undoes_only_the_dividend_scaling():
+    # Source close 40 (split-adjusted), traded 80 after a 2 for 1 split, and
+    # dividends that bring the adjusted close to 20.  Volume 30,000 is
+    # split-adjusted, so the traded value is 40 * 30,000 = 1.2 million.
+    bars = _research_bars(close=20.0, raw_close=80.0, split_factor=2.0, volume=30_000.0)
+    assert entry_eligibility(_instrument(), bars, Side.LONG, FILTERS,
+                             require_easy_to_borrow=True) is None
+    # On adjusted prices the value is 600,000, under the floor of a million.
+    plain = bars[["open", "high", "low", "close", "volume"]]
+    assert entry_eligibility(_instrument(), plain, Side.LONG, FILTERS,
+                             require_easy_to_borrow=True) == "below_min_dollar_volume"
+    thin = _research_bars(close=20.0, raw_close=80.0, split_factor=2.0, volume=24_000.0)
+    assert entry_eligibility(_instrument(), thin, Side.LONG, FILTERS,
+                             require_easy_to_borrow=True) == "below_min_dollar_volume"

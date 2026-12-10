@@ -90,33 +90,6 @@ def sign_flip_pvalue(cluster_sums: Sequence[float], n_perm: int = 10000, seed: i
     return (1 + int((totals >= observed - tolerance).sum())) / (n_perm + 1)
 
 
-def block_bootstrap_ci(returns: Sequence[float], block: int = 5, n: int = 5000,
-                       seed: int = 0) -> tuple[float, float, float]:
-    """Mean return with a 95% confidence interval: (mean, lower, upper).
-
-    Circular block bootstrap: resamples are built from runs of ``block``
-    consecutive observations (wrapping round the end), which keeps short-run
-    autocorrelation and volatility clustering intact.  The interval is the
-    2.5th to 97.5th percentile of the resampled means.
-    """
-    data = np.asarray(returns, dtype=float)
-    size = len(data)
-    if size == 0:
-        return float("nan"), float("nan"), float("nan")
-    rng = np.random.default_rng(seed)
-    blocks = math.ceil(size / block)
-    offsets = np.arange(block)
-    means = np.empty(n)
-    batch = 250                      # bounds memory for long return series
-    for start in range(0, n, batch):
-        count = min(batch, n - start)
-        starts = rng.integers(0, size, size=(count, blocks))
-        index = (starts[:, :, None] + offsets).reshape(count, -1)[:, :size] % size
-        means[start:start + count] = data[index].mean(axis=1)
-    lower, upper = np.percentile(means, [2.5, 97.5])
-    return float(data.mean()), float(lower), float(upper)
-
-
 # Sum over j >= 1 of log(max(j, 2)) / (j * exp(sqrt(log j))): the direct sum
 # to 2e7 plus the closed-form tail integral 2 * exp(-a) * (a^3 + 3a^2 + 6a + 6),
 # a = sqrt(log N), with Euler-Maclaurin corrections gives 12.645107872871751.

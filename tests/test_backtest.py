@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+from dataclasses import replace
 from datetime import date
 
 import numpy as np
@@ -418,14 +419,17 @@ PAYLOAD = {
 
 def test_parse_chart_adjusts_prices_drops_gaps_and_keeps_the_last_duplicate():
     bars = public_data.parse_chart(PAYLOAD)
-    assert list(bars.columns) == ["open", "high", "low", "close", "volume"]
+    assert list(bars.columns) == ["open", "high", "low", "close", "volume", "raw_close",
+                                  "split_factor"]
     assert bars.index.tolist() == [pd.Timestamp("2024-01-02"), pd.Timestamp("2024-01-03"),
                                    pd.Timestamp("2024-07-05")]
     assert bars.index.tz is None and bars.index.is_monotonic_increasing
     # Factor 0.5 on the first row, 0.95 on the second; volume is left alone.
-    assert bars.iloc[0].tolist() == pytest.approx([5.0, 6.0, 4.5, 5.5, 1000.0])
-    assert bars.iloc[1].tolist() == pytest.approx([19.0, 20.9, 17.1, 19.0, 2000.0])
-    assert bars.iloc[2].tolist() == pytest.approx([41.0, 45.0, 40.0, 43.0, 4100.0])
+    # Without split events the traded price is the source's close, not the
+    # dividend-adjusted one.
+    assert bars.iloc[0].tolist() == pytest.approx([5.0, 6.0, 4.5, 5.5, 1000.0, 11.0, 1.0])
+    assert bars.iloc[1].tolist() == pytest.approx([19.0, 20.9, 17.1, 19.0, 2000.0, 20.0, 1.0])
+    assert bars.iloc[2].tolist() == pytest.approx([41.0, 45.0, 40.0, 43.0, 4100.0, 43.0, 1.0])
     assert all(dtype == float for dtype in bars.dtypes)
     wrapped = public_data.parse_chart({"chart": {"result": [PAYLOAD], "error": None}})
     pd.testing.assert_frame_equal(wrapped, bars)
@@ -439,6 +443,75 @@ def test_parse_chart_uses_new_york_session_dates():
     bars = public_data.parse_chart(payload)
     assert bars.index.tolist() == [pd.Timestamp("2024-01-08")]
     assert bars["close"].iloc[0] == 1.0            # no adjclose block: prices as reported
+
+
+def split_payload(splits: list[tuple[str, float, float]]) -> dict:
+    """Four sessions at a source close of 10 (split-adjusted), dividends at
+    90% of it, and the given (effective day, numerator, denominator) splits."""
+    days = ["2024-01-02", "2024-01-03", "2024-01-04", "2024-01-05"]
+    return {"timestamp": [stamp(day) for day in days],
+            "events": {"splits": {str(stamp(day)): {"date": stamp(day), "numerator": num,
+                                                     "denominator": den,
+                                                     "splitRatio": f"{num:g}:{den:g}"}
+                                  for day, num, den in splits}},
+            "indicators": {"quote": [{"open": [10.0] * 4, "high": [10.0] * 4, "low": [10.0] * 4,
+                                      "close": [10.0] * 4, "volume": [300.0] * 4}],
+                           "adjclose": [{"adjclose": [9.0] * 4}]}}
+
+
+def test_parse_chart_rebuilds_the_traded_price_from_later_splits():
+    # A 3 for 2 split effective on 4 January applies to the two bars before it.
+    bars = public_data.parse_chart(split_payload([("2024-01-04", 3.0, 2.0)]))
+    assert bars["split_factor"].tolist() == [1.5, 1.5, 1.0, 1.0]
+    assert bars["raw_close"].tolist() == pytest.approx([15.0, 15.0, 10.0, 10.0])
+    # The first five columns are untouched: dividend-adjusted prices, source volume.
+    assert bars["close"].tolist() == pytest.approx([9.0] * 4)
+    assert bars["volume"].tolist() == [300.0] * 4
+
+
+def test_parse_chart_multiplies_every_later_split():
+    bars = public_data.parse_chart(split_payload([("2024-01-03", 4.0, 1.0),
+                                                  ("2024-01-05", 10.0, 1.0)]))
+    assert bars["split_factor"].tolist() == [40.0, 10.0, 10.0, 1.0]
+    assert bars["raw_close"].tolist() == pytest.approx([400.0, 100.0, 100.0, 10.0])
+    # A reverse split (1 for 8) lowers the traded price of the earlier bars.
+    reverse = public_data.parse_chart(split_payload([("2024-01-05", 1.0, 8.0)]))
+    assert reverse["raw_close"].tolist() == pytest.approx([1.25, 1.25, 1.25, 10.0])
+
+
+def test_parse_chart_without_events_trades_at_the_source_close():
+    payload = split_payload([])
+    del payload["events"]
+    bars = public_data.parse_chart(payload)
+    assert bars["split_factor"].tolist() == [1.0] * 4
+    assert bars["raw_close"].tolist() == [10.0] * 4
+
+
+def split_history(sessions: int = 280) -> pd.DataFrame:
+    """A stock rising from 6 to about 8.8 in adjusted terms, with a dip on the
+    last session (RSI(2) under 10, still above its 50-day average).  It split
+    10 for 1 later, so it actually traded at ten times those prices."""
+    closes = [6.0 + 0.01 * i for i in range(sessions)]
+    closes[-1] = closes[-2] - 0.15
+    bars = frame(closes, volumes=np.full(sessions, 10_000_000.0))
+    bars["raw_close"] = bars["close"] * 10.0
+    bars["split_factor"] = 10.0
+    return bars
+
+
+def test_backtest_admits_a_stock_that_split_later_when_it_traded_above_the_floor():
+    stock_dip = {**DIP, "name": "stock_dip", "groups": ["stock"]}
+    cfg = config([stock_dip], stocks={"NVDA": "Information Technology"}, min_history=260)
+    cfg = replace(cfg, universe=replace(cfg.universe, filters=replace(
+        cfg.universe.filters, min_price=10.0)))
+    bars = {"SPY": frame([100.0 + 0.1 * i for i in range(280)]), "NVDA": split_history()}
+    day = bars["NVDA"].index[-1].date()
+    # Adjusted close about 8.6, traded price about 86: the floor of 10 reads the latter.
+    result = run_backtest(cfg, bars, start=day, end=day)
+    assert [(d.symbol, d.action) for _, d in result.decisions] == [("NVDA", Action.ENTER_LONG)]
+    plain = {"SPY": bars["SPY"], "NVDA": bars["NVDA"][["open", "high", "low", "close", "volume"]]}
+    refused = run_backtest(cfg, plain, start=day, end=day)
+    assert [d.reason for _, d in refused.decisions] == ["below_min_price"]
 
 
 def test_load_daily_reads_the_cache_and_downloads_only_what_is_missing(tmp_path, monkeypatch):

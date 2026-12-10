@@ -35,10 +35,15 @@ CLOSE_KIND, CAT_KIND, FLAT_KIND, SMOKE_KIND = "close", "cat", "flat", "smoke"
 INTRADAY_KINDS = (CAT_KIND, FLAT_KIND)       # market day orders, settled as soon as they fill
 MOC_UNSUPPORTED_KEY = "moc_unsupported"
 SMOKE_ORDERS_KEY = "smoke_orders"             # client ids of `paper-smoke` orders not yet flat
-_MAX_RETRY = 3                                # intraday exits: at most this many re-sends a session
+_MAX_RETRY = 3                                # at most this many re-sends of one order a session
 # Words by which a refusal names the order type or time in force rather than the
 # order itself (buying power, shortability, a wash trade and so on).
 _CLS_REFUSAL = re.compile(r"\bcls\b|time.in.force|market.on.close|\bmoc\b|auction", re.IGNORECASE)
+# The documented refusals that are about the order itself, which a limit order
+# for the same shares would only meet again.  Alpaca does not document how it
+# words a refusal of cls, so any other refusal of a cls exit is retried as a limit.
+_ORDER_REFUSAL = re.compile(r"buying.power|wash.trade|short|borrow|insufficient.qty|fractional"
+                            r"|client.order.id|tradable", re.IGNORECASE)
 
 
 class ExecutionError(RuntimeError):
@@ -71,6 +76,12 @@ def refuses_cls(reason: str) -> bool:
     """True when a rejection is about the cls time in force itself, the only
     refusal that a limit day order for the same shares can get round."""
     return bool(_CLS_REFUSAL.search(reason or ""))
+
+
+def names_order(reason: str) -> bool:
+    """True when a rejection is one of the documented refusals of the order
+    itself (buying power, shortability, a wash trade, the quantity held)."""
+    return bool(_ORDER_REFUSAL.search(reason or ""))
 
 
 def moc_unsupported(store: Store, session_date: date) -> bool:
@@ -135,6 +146,33 @@ def _request_from_row(row: Mapping) -> OrderRequest:
                         row["type"], row["time_in_force"], row["limit_price"])
 
 
+def close_order_ids(session_date: date, symbol: str, side: str) -> list[str]:
+    """Every id the close run may use for one symbol and side in a session:
+    the base id, then the re-sends ``-r1`` to ``-r3``.  The last one journalled
+    is the one that stands for the symbol."""
+    return [client_order_id(session_date, CLOSE_KIND, symbol, side, retry)
+            for retry in range(_MAX_RETRY + 1)]
+
+
+def _shape(qty: int, parts: Sequence[Decision]) -> tuple:
+    """What makes two orders of one symbol and side the same order."""
+    return qty, sorted((part.action.value, part.sleeve, part.lot_id or "", part.qty)
+                       for part in parts)
+
+
+def has_exit(intent: OrderIntent) -> bool:
+    """True when the order closes at least one lot."""
+    return any(part.action is Action.EXIT for part in intent.parts)
+
+
+def unknown_outcome(store: Store, order_id: str) -> bool:
+    """True when a submission of ``order_id`` went unanswered: the order may
+    still reach the broker, so its id must not be given up for another."""
+    return any(row["kind"] == "order_unknown"
+               and (row["detail"] or {}).get("client_order_id") == order_id
+               for row in store.events(min_level="warning"))
+
+
 class _Desk:
     """One submission pass: the collaborators plus the tallies of what happened."""
 
@@ -154,17 +192,33 @@ class _Desk:
         self.unknown: list[str] = []
         self.not_sent: list[str] = []
         self.moc_fallback = False
+        self.clock_failed = False
+
+    def broker_window(self) -> bool | None:
+        """Whether the broker's clock, read now, is inside the cls window;
+        None when the clock cannot be read (one retry), which is alerted once."""
+        for _ in range(2):
+            try:
+                return in_cls_window(self.broker.clock().now, self.session, self.config)
+            except BrokerError as exc:
+                error = exc
+        if not self.clock_failed:
+            self.clock_failed = True
+            message = (f"The broker's clock could not be read during the close run ({error}). "
+                       "The cls window was judged on this machine's clock instead.")
+            self.store.log_event("warning", "broker_clock", message)
+            self.notifier.send("warning", "Broker clock unreadable", message,
+                               key=f"broker-clock-{self.day}")
+        return None
 
     def cls_window_open(self) -> bool:
         """Judged on the broker's clock at the moment of asking, not at the
-        start of the run: a slow run must not send cls after the cutoff.  An
-        unreadable clock counts as closed."""
+        start of the run: a slow run must not send cls after the cutoff.  When
+        that clock cannot be read the local clock, already checked, decides:
+        the broker adapter checks its own clock again before it sends."""
         if not in_cls_window(self.now, self.session, self.config):
             return False
-        try:
-            return in_cls_window(self.broker.clock().now, self.session, self.config)
-        except BrokerError:
-            return False
+        return self.broker_window() is not False
 
     def use_cls(self) -> bool:
         return (self.config.style == "moc" and not moc_unsupported(self.store, self.day)
@@ -180,21 +234,23 @@ class _Desk:
     def journal(self, intent: OrderIntent, request: OrderRequest) -> None:
         self.store.record_order_intent(self.run_id, self.day, request, ref_price=intent.ref_price,
                                        quote=self.quotes.get(intent.symbol), parts=intent.parts)
+        self.rows = {row["client_order_id"]: row for row in self.store.orders(self.day)}
         self.symbols.add(intent.symbol)
 
     def place(self, intent: OrderIntent) -> None:
         """Send the order of one symbol, or pick up where an earlier attempt
         of this run left it."""
-        base = client_order_id(self.day, CLOSE_KIND, intent.symbol, intent.side)
-        row = self.rows.get(client_order_id(self.day, CLOSE_KIND, intent.symbol, intent.side, 1),
-                            self.rows.get(base))
-        if row is None:
+        ids = close_order_ids(self.day, intent.symbol, intent.side)
+        taken = [key for key in ids if key in self.rows]
+        request: OrderRequest | None
+        if not taken:
             if len(self.symbols) >= self.config.max_orders_per_run:
                 self.not_sent.append(intent.symbol)
                 return
-            request = self.build(intent, base, self.use_cls())
+            request = self.build(intent, ids[0], self.use_cls())
             self.journal(intent, request)
         else:
+            row = self.rows[taken[-1]]
             request = _request_from_row(row)
             self.order_ids[intent.symbol] = request.client_order_id
             if row["status"] != INTENT_STATUS:          # the broker answered on an earlier attempt
@@ -205,24 +261,29 @@ class _Desk:
                 self.store.update_order(known)
                 self.note(known.client_order_id, known.status, known.reject_reason)
                 return
-            if request.time_in_force == "cls" and not self.use_cls():
-                request = self.fall_back(intent, request, "canceled",
-                                         "never sent: the cls window closed before submission")
-        self.send(intent, request)
+            if _shape(request.qty, self.store.order_parts(request.client_order_id)) != _shape(
+                    intent.qty, intent.parts):
+                # Netted again on resume: an id is never reused for other shares.
+                # A limit order that replaced a cls order stays a limit order.
+                request = self.replace(intent, request, "canceled",
+                                       "superseded on resume by an order netted again",
+                                       cls=request.time_in_force == "cls" and self.use_cls())
+            elif request.time_in_force == "cls" and not self.use_cls():
+                request = self.replace(intent, request, "canceled",
+                                       "never sent: the cls window closed before submission")
+        if request is not None:
+            self.send(intent, request)
 
     def send(self, intent: OrderIntent, request: OrderRequest) -> None:
         self.order_ids[intent.symbol] = request.client_order_id
         try:
             order = self.broker.submit(request)
         except BrokerRejected as exc:
-            # Only a refusal of cls itself, or one met after the cutoff, is worth
-            # a limit order for the same shares; any other refusal would only be
-            # repeated.  The retired cls order is a fallback, not a rejection.
-            open_window = self.cls_window_open() if request.time_in_force == "cls" else True
-            if request.time_in_force == "cls" and (refuses_cls(exc.reason) or not open_window):
-                if open_window:
-                    flag_moc_unsupported(self.store, self.day, exc.reason, self.notifier)
-                self.send(intent, self.fall_back(intent, request, "rejected", exc.reason))
+            # The retired cls order is a fallback, not a rejection.
+            if request.time_in_force == "cls" and self.retry_as_limit(intent, exc.reason):
+                retry = self.replace(intent, request, "rejected", exc.reason)
+                if retry is not None:
+                    self.send(intent, retry)
                 return
             self.store.mark_order(request.client_order_id, "rejected", reject_reason=exc.reason)
             self.note(request.client_order_id, "rejected", exc.reason)
@@ -231,24 +292,53 @@ class _Desk:
             self.unknown.append(request.client_order_id)
             self.store.log_event("warning", "order_unknown",
                                  f"{request.client_order_id}: no answer from the broker ({exc}); "
-                                 "the intent stays open and is resolved by its id later")
+                                 "the intent stays open and is resolved by its id later",
+                                 detail={"client_order_id": request.client_order_id})
             return
         self.store.update_order(order)
         self.note(order.client_order_id, order.status, order.reject_reason)
 
-    def fall_back(self, intent: OrderIntent, request: OrderRequest, status: str,
-                  reason: str) -> OrderRequest:
-        """Retire a cls order that cannot stand and journal the limit order
-        that replaces it (id suffix ``-r1``).  The retired order is marked
-        settled at once: its decisions are booked through the replacement."""
-        retry = self.build(intent, client_order_id(self.day, CLOSE_KIND, intent.symbol,
-                                                   intent.side, 1), cls=False)
+    def retry_as_limit(self, intent: OrderIntent, reason: str) -> bool:
+        """Whether a refused cls order is worth a limit order for the same
+        shares: a refusal of cls itself, one met after the cutoff (on a clock
+        that was read), and for an exit any refusal that is not one of the
+        documented refusals of the order itself.  Others would only be repeated."""
+        if refuses_cls(reason):
+            if self.broker_window():
+                flag_moc_unsupported(self.store, self.day, reason, self.notifier)
+            return True
+        if self.broker_window() is False:
+            return True
+        return has_exit(intent) and not names_order(reason)
+
+    def replace(self, intent: OrderIntent, request: OrderRequest, status: str, reason: str, *,
+                cls: bool = False) -> OrderRequest | None:
+        """Retire an order that cannot stand and journal the one that replaces
+        it under the next free retry id (``-r1`` and so on).  The retired order
+        is marked settled at once: its decisions are booked through the
+        replacement.  None, with the order counted as rejected, when the
+        session's retry ids are used up."""
+        free = [key for key in close_order_ids(self.day, intent.symbol, intent.side)
+                if key not in self.rows]
+        if not free:
+            self.note(request.client_order_id, "rejected",
+                      f"{reason}; no retry id left for this session")
+            return None
+        retry = self.build(intent, free[0], cls=cls)
         with self.store.transaction():
             self.store.mark_order(request.client_order_id, status, reject_reason=reason)
             self.store.mark_settled(request.client_order_id)
             self.journal(intent, retry)
-        self.moc_fallback = True
+        self.moc_fallback = self.moc_fallback or request.time_in_force != retry.time_in_force
         return retry
+
+    def resolve_unknown(self, intents: Sequence[OrderIntent]) -> None:
+        """Ask the broker once more about every unanswered submission of this
+        pass and send it again (same id, so at most once) while it is unknown."""
+        unknown, self.unknown = set(self.unknown), []
+        for intent in intents:
+            if self.order_ids.get(intent.symbol) in unknown:
+                self.place(intent)
 
     def note(self, order_id: str, status: str, reason: str) -> None:
         if status == "rejected":
@@ -272,10 +362,11 @@ def submit_plan(plan: BookPlan, *, broker: Broker, store: Store, run_id: str,
         raise ExecutionError("orders are only sent while the session is open")
     desk = _Desk(broker=broker, store=store, run_id=run_id, session=session, now=now,
                  quotes=quotes, config=execution_config, notifier=notifier)
-    exits_first = sorted(plan.orders, key=lambda order: (
-        not any(part.action is Action.EXIT for part in order.parts), order.symbol))
+    exits_first = sorted(plan.orders, key=lambda order: (not has_exit(order), order.symbol))
     for intent in exits_first:
         desk.place(intent)
+    if desk.unknown:
+        desk.resolve_unknown(exits_first)
     if desk.not_sent:
         message = (f"{len(desk.not_sent)} order(s) were not sent because the run reached "
                    f"max_orders_per_run = {execution_config.max_orders_per_run}: "
@@ -286,8 +377,29 @@ def submit_plan(plan: BookPlan, *, broker: Broker, store: Store, run_id: str,
         lines = [f"{order_id}: {reason}" for order_id, reason in desk.rejected]
         lines += [f"{order_id}: no answer from the broker" for order_id in desk.unknown]
         notifier.send("warning", f"{len(lines)} order(s) rejected or unanswered", "\n".join(lines))
+    _alert_lost_exits(plan, desk, store, notifier)
     return SubmitResult(desk.order_ids, tuple(desk.accepted), tuple(desk.rejected),
                         tuple(desk.unknown), tuple(desk.not_sent), desk.moc_fallback)
+
+
+def _alert_lost_exits(plan: BookPlan, desk: _Desk, store: Store, notifier: Notifier) -> None:
+    """One critical alert, naming the lots, for every exit that ends the pass
+    rejected, unanswered or cut by the order cap: the lot stays open."""
+    failed = dict(desk.rejected) | {order_id: "no answer from the broker yet"
+                                    for order_id in desk.unknown}
+    lost: list[str] = []
+    for intent in plan.orders:
+        lots = [part.lot_id or "" for part in intent.parts if part.action is Action.EXIT]
+        reason = ("not sent: order cap" if intent.symbol in desk.not_sent
+                  else failed.get(desk.order_ids.get(intent.symbol, "")))
+        if lots and reason:
+            lost.append(f"{', '.join(lots)} ({intent.symbol}: {reason})")
+    if lost:
+        message = ("Exits that did not reach the broker this pass; the lots stay open: "
+                   + "; ".join(lost) + ".")
+        store.log_event("critical", "exit_not_sent", message)
+        notifier.send("critical", "Exit not sent", message,
+                      key=f"exit-not-sent-{plan.session_date}-{len(lost)}-{lost[0]}")
 
 
 def submit_exits(lots: Sequence[Lot], *, kind: str, reason: str, broker: Broker, store: Store,

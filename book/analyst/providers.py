@@ -10,6 +10,7 @@ key is scrubbed from every error message, so it cannot reach the audit log.
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, Mapping, Protocol
@@ -185,6 +186,11 @@ def read_api_key(env: Mapping[str, str]) -> str:
             key = Path(env[KEY_FILE_ENV]).read_text(encoding="utf-8").strip()
         except UnicodeDecodeError:      # the decode error holds the file's bytes: do not chain it
             raise ProviderError(f"the file named by {KEY_FILE_ENV} is not UTF-8 text") from None
+        except PermissionError:
+            raise ProviderError(
+                f"cannot read the file named by {KEY_FILE_ENV}: permission denied for user id "
+                f"{os.getuid()}. Give that user read access to the host file, for example "
+                "`sudo chgrp 10001 deploy/llm.key` and `chmod 640 deploy/llm.key`.") from None
     if not key:
         raise ProviderError(f"no LLM key: set {KEY_ENV} or {KEY_FILE_ENV}")
     return key

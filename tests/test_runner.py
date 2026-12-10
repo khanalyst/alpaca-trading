@@ -10,11 +10,13 @@ from datetime import date, datetime, timedelta
 import pandas as pd
 import pytest
 
-from book import execution, risk, runner
-from book.models import Exposure, RiskMode, Side
+from book import execution, report, risk, runner
+from book.models import Exposure, ProvisionalBar, RiskMode, Side
 from book.sim import SimBroker, SimMarketData
 from book.store import Store, read_heartbeat
-from tests.test_execution import (Env, FlakyBroker, RejectingBroker, at, held_lot, make_config,
+from tests.test_execution import BARS as SMALL_BARS
+from tests.test_execution import (D2, Dies, Env, FlakyBroker, RejectingBroker, Unanswering, at,
+                                  enter, held_lot, leave, make_bars, make_config, plan_of,
                                   scenario_bars, scenario_days)
 
 BARS = scenario_bars()
@@ -426,6 +428,8 @@ def test_orders_still_working_keep_the_session_pending(tmp_path, style, minute, 
     broker = StickyBroker(env.world)
     pending = reconcile(env, B, broker=broker)
     assert pending["status"] == "pending" and len(pending["pending_orders"]) == 4
+    packet = env.store.runtime_dir / "outbox" / B.isoformat() / "close.json"
+    assert not packet.exists()                           # the analyst reads only the final one
     assert pending["mismatches"] == []                   # the fills are known, just not booked
     assert env.store.get_run("reconcile", B)["status"] == "running"
     assert env.store.open_lots() == []
@@ -433,7 +437,7 @@ def test_orders_still_working_keep_the_session_pending(tmp_path, style, minute, 
     assert len(broker.cancelled) == cancelled
     broker.released = True
     done = reconcile(env, B, 16, 25, broker=broker)
-    assert (done["status"], done["opened_lots"]) == ("completed", 4)
+    assert (done["status"], done["opened_lots"]) == ("completed", 4) and packet.exists()
     env.store.close()
 
 
@@ -892,5 +896,231 @@ def test_cycles_hold_the_journal_lock_and_tick_waits_when_it_is_taken(env):
             close(env, A)
         log = run_day(env, A, (15, 44), (15, 44))
     assert ("15:44", "close:busy") in log and env.world.orders == {}
-    assert env.notifier.titles("critical") == []
+    assert env.notifier.titles("critical") == ["Close run blocked"]     # said at once, once
     assert close(env, A)["status"] == "completed"
+
+
+def test_provisional_row_carries_the_traded_price_columns_of_research_history():
+    stamp = pd.Timestamp("2024-06-07")
+    bar = ProvisionalBar("NVDA", stamp.date(), 120.0, 122.0, 119.0, 121.0, 5e6,
+                         at(stamp.date(), 15, 44))
+    live = pd.DataFrame({"open": [1.0], "high": [1.0], "low": [1.0], "close": [118.0],
+                         "volume": [1.0]}, index=pd.DatetimeIndex(["2024-06-06"]))
+    row = runner._provisional_row(live, bar, stamp)
+    # Broker history: the five bar columns only, exactly as before.
+    assert list(row.columns) == ["open", "high", "low", "close", "volume"]
+    assert row.iloc[0].tolist() == [120.0, 122.0, 119.0, 121.0, 5e6]
+    # Research history (a replay): yesterday's split factor and traded-to-adjusted ratio.
+    research = live.assign(raw_close=[1180.0 * 1.01], split_factor=[10.0])
+    row = runner._provisional_row(research, bar, stamp)
+    assert list(row.columns) == [*live.columns, "raw_close", "split_factor"]
+    assert row.iloc[0].tolist() == pytest.approx([120.0, 122.0, 119.0, 121.0, 5e6,
+                                                  1210.0 * 1.01, 10.0])
+    assert row.index.tolist() == [stamp]
+
+
+# --------------------------------------------------------------------------
+# Regressions from the second review
+# --------------------------------------------------------------------------
+
+class DiesOnRetry(SimBroker):
+    """The process dies when it sends a ``-r1`` re-send."""
+
+    def submit(self, request):
+        if request.client_order_id.endswith("-r1"):
+            raise RuntimeError("process killed")
+        return super().submit(request)
+
+
+@pytest.mark.parametrize("change", ["none", "paused", "frozen"])
+def test_a_resumed_run_filters_a_fallback_that_never_reached_the_broker(env, change):
+    session(env, A)
+    env.world.reject_next("XLF", "time_in_force cls is not supported for this account")
+    assert close(env, B, broker=DiesOnRetry(env.world))["status"] == "failed"
+    if change == "paused":
+        risk.pause(env.store, "operator stops entries after the failure")
+    elif change == "frozen":
+        env.world.inject_foreign_order("XLF", "sell", 5, limit_price=999.0)
+    close(env, B, 15, 46)
+    sent = [key for key in sim_orders(env, B) if "XLF" in key]
+    if change == "none":
+        assert sent == ["bk-20251127-close-XLF-b-r1"]
+    else:
+        assert sent == [] and decisions(env, B)[("etf_dip_buy", "XLF")][0] == "skip"
+
+
+def test_a_paused_resume_still_sends_an_exit_that_was_netted_with_an_entry(tmp_path):
+    env = Env.build(tmp_path, make_bars(SMALL_BARS))
+    now = env.go(D2, 15, 44)
+    lot = held_lot(env, "SPY", 100, price=101.0)
+    plan = plan_of(D2, [leave(lot, 102.0), enter("SPY", 30, 102.0, sleeve="index_weak_close")])
+    env.store.start_run("close", D2, config_fingerprint="f", code_version="v")
+    with pytest.raises(RuntimeError):
+        execution.submit_plan(plan, broker=Dies(env.world), store=env.store, run_id=f"close-{D2}",
+                              session=env.world.session(D2), now=now, quotes={},
+                              execution_config=env.config.execution, notifier=env.notifier)
+    resumed, withheld = runner._recheck_resumed_plan(plan, env.store, env.broker, D2, False,
+                                                     "paused", {}, True)
+    assert withheld == {} and [(o.side, o.qty) for o in resumed.orders] == [("sell", 100)]
+    sent = execution.submit_plan(resumed, broker=env.broker, store=env.store,
+                                 run_id=f"close-{D2}", session=env.world.session(D2),
+                                 now=env.go(D2, 15, 46), quotes={},
+                                 execution_config=env.config.execution, notifier=env.notifier)
+    assert sent.order_ids == {"SPY": "bk-20260106-close-SPY-s-r1"}
+    assert env.world.orders["bk-20260106-close-SPY-s-r1"].qty == 100
+    env.store.close()
+
+
+def test_an_exit_netted_again_is_withheld_while_the_earlier_order_may_still_arrive(tmp_path):
+    env = Env.build(tmp_path, make_bars(SMALL_BARS))
+    now = env.go(D2, 15, 44)
+    lot = held_lot(env, "SPY", 100, price=101.0)
+    plan = plan_of(D2, [leave(lot, 102.0), enter("SPY", 30, 102.0, sleeve="index_weak_close")])
+    env.store.start_run("close", D2, config_fingerprint="f", code_version="v")
+    execution.submit_plan(plan, broker=Unanswering(env.world), store=env.store,
+                          run_id=f"close-{D2}", session=env.world.session(D2), now=now, quotes={},
+                          execution_config=env.config.execution, notifier=env.notifier)
+    resumed, withheld = runner._recheck_resumed_plan(plan, env.store, env.broker, D2, False,
+                                                     "paused", {}, True)
+    assert resumed.orders == () and "may still reach the broker" in withheld[lot.lot_id]
+    env.store.close()
+
+
+class LosesXLF(SimBroker):
+    """Every submission of an XLF sell goes unanswered until ``healed``."""
+
+    healed = False
+
+    def submit(self, request):
+        if request.symbol == "XLF" and request.side == "sell" and not self.healed:
+            raise execution.BrokerError("read timed out")
+        return super().submit(request)
+
+
+def test_an_unanswered_exit_keeps_the_close_run_open_and_tick_sends_it_again(env):
+    session(env, A)
+    session(env, B)
+    broker = LosesXLF(env.world)
+    state: dict = {}
+    env.world.set_time(at(C, 15, 44))
+    assert runner.tick(at(C, 15, 44), state, **{**env.deps(), "broker": broker})[-1] == \
+        "close:pending"
+    assert "Exit not sent" in env.notifier.titles("critical")
+    assert env.store.get_run("close", C)["status"] == "pending"
+    broker.healed = True
+    env.world.set_time(at(C, 15, 45))
+    assert "close:completed" in runner.tick(at(C, 15, 45), state,
+                                             **{**env.deps(), "broker": broker})
+    assert "bk-20251128-close-XLF-s" in env.world.orders
+    reconcile(env, C)
+    assert not [lot for lot in env.store.open_lots() if lot.symbol == "XLF"]
+
+
+def test_a_catastrophe_exit_is_sent_where_the_broker_holds_more_than_the_lots(env):
+    env.go(B, 10, 0)
+    held_lot(env, "AAPL", 10, sleeve="stock_dip_buy", price=env.world.price("AAPL"), entry_date=A)
+    env.world.inject_position("AAPL", 11)               # one extra share bought by hand
+    runner.run_monitor(env.go(B, 10, 0), **env.deps())
+    env.world.set_drift_bps(-2500, "AAPL")
+    result = runner.run_monitor(env.go(B, 10, 5), **env.deps())
+    assert result["catastrophe_exits"] == ["bk-20251127-cat-AAPL-s"]
+    assert env.world.positions == {"AAPL": 1}
+
+
+def test_a_withheld_catastrophe_exit_is_a_critical_alert_said_once(env):
+    env.go(B, 10, 0)
+    held_lot(env, "AAPL", 10, sleeve="stock_dip_buy", price=env.world.price("AAPL") * 1.2,
+             entry_date=A)
+    for minute in range(0, 40, 5):
+        env.world.reject_next("AAPL", "trading halted")
+        result = runner.run_monitor(env.go(B, 10, minute), **env.deps())
+    assert result["catastrophe_exits"] == []
+    titles = env.notifier.titles("critical")
+    assert titles.count("Catastrophe exit") == 4 and titles.count("Catastrophe exit withheld") == 1
+
+
+def test_a_catastrophe_exit_behind_a_foreign_order_is_alerted(env):
+    env.go(B, 10, 0)
+    held_lot(env, "AAPL", 10, sleeve="stock_dip_buy", price=env.world.price("AAPL") * 1.2,
+             entry_date=A)
+    env.world.inject_foreign_order("AAPL", "buy", 1, limit_price=1.0)
+    runner.run_monitor(env.go(B, 10, 0), **env.deps())
+    runner.run_monitor(env.go(B, 10, 5), **env.deps())
+    assert env.notifier.titles("critical") == ["Catastrophe exit withheld"]
+
+
+def test_symbols_cut_by_the_order_cap_are_journalled_as_skips(tmp_path):
+    env = Env.build(tmp_path, scenario_bars(),
+                    make_config(tmp_path, execution={"max_orders_per_run": 1}))
+    result = close(env, A)
+    assert (result["entries"], result["skips"], result["orders"], result["not_sent"]) == (
+        1, 1, 1, ["SPY"])
+    assert decisions(env, A)[("index_weak_close", "SPY")] == ("skip", 0, "order_cap")
+    env.store.close()
+
+
+def test_a_monitor_kept_out_by_the_lock_is_alerted(env):
+    with runner.trader_lock(env.store.runtime_dir):
+        run_day(env, B, (10, 0), (10, 20))
+    assert env.notifier.titles("warning") == ["Monitor blocked"]
+
+
+def test_a_catch_up_kept_out_by_the_lock_is_tried_again(env):
+    close(env, B)
+    state: dict = {}
+    with runner.trader_lock(env.store.runtime_dir):
+        assert "catch_up_reconcile:busy" in runner.tick(env.go(C, 9, 31), state, **env.deps())
+    assert "catch_up_reconcile:completed" in runner.tick(env.go(C, 9, 36), state, **env.deps())
+    assert env.store.get_run("reconcile", B)["status"] == "completed"
+
+
+class AccountFailsAfterTheClose(SimBroker):
+    def account(self):
+        if self.world.now.hour >= 16:
+            raise RuntimeError("account endpoint down")
+        return super().account()
+
+
+def test_a_failing_reconcile_pages_under_one_key(env, monkeypatch):
+    close(env, A)
+    keys = []
+    monkeypatch.setattr(env.notifier, "send",
+                        lambda level, title, body="", *, key=None: keys.append((title, key)))
+    broker = AccountFailsAfterTheClose(env.world)
+    for minute in (20, 25):
+        assert reconcile(env, A, minute=minute, broker=broker)["status"] == "failed"
+    assert keys == [("Reconcile run failed", f"reconcile-failed-{A}")] * 2
+
+
+def test_a_session_missed_entirely_is_known_and_no_return_spans_it(env):
+    session(env, A)
+    session(env, C)                                     # B: the service was down all day
+    assert report.journal_sessions(env.store) == [A.isoformat(), B.isoformat(), C.isoformat()]
+    assert report._returns(env.store).empty
+    assert report._sessions_without_mark(env.store) == [B.isoformat()]
+
+
+class AfterHoursData(LateData):
+    """Daily bars late, and minute bars and quotes that show a price from
+    after the session."""
+
+    def session_bars(self, symbols, session, asof):
+        return {symbol: replace(bar, last=999.0)
+                for symbol, bar in super().session_bars(symbols, session, asof).items()}
+
+
+def test_a_stand_in_close_is_never_a_price_from_after_the_session(env):
+    close(env, B)
+    booked = reconcile(env, B, 17, 0, data=AfterHoursData(env.world))
+    assert booked["stand_in_closes"] == ["AAPL", "QQQ", "SPY", "XLF"]
+    previous = float(BARS["SPY"]["close"].loc[pd.Timestamp(A)])
+    assert env.store.get_state(runner.BENCHMARK_CLOSES_KEY)[B.isoformat()] == previous
+
+
+def test_an_untradable_universe_symbol_is_not_reported_as_missing_data(tmp_path):
+    bars = {symbol: frame for symbol, frame in scenario_bars().items() if symbol != "JPM"}
+    env = Env.build(tmp_path, bars)
+    first, _ = session(env, A)
+    assert "Market data missing" not in env.notifier.titles()
+    assert "JPM" not in first["blocked_symbols"] and first["status"] == "completed"
+    env.store.close()

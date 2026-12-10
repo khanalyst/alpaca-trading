@@ -63,8 +63,18 @@ def ibs(df: pd.DataFrame) -> pd.Series:
 
 
 def avg_dollar_volume(df: pd.DataFrame, n: int = 20) -> pd.Series:
-    """Mean of ``close * volume`` over the last ``n`` rows (NaN until ``n`` exist)."""
-    return (df["close"] * df["volume"]).rolling(n, min_periods=n).mean()
+    """Mean daily traded value over the last ``n`` rows (NaN until ``n`` exist).
+
+    A day's value is ``close * volume``.  Public research bars carry
+    ``raw_close`` and ``split_factor`` (see ``book.public_data``); for them the
+    day's value is ``raw_close / split_factor * volume``, which undoes the
+    dividend scaling of ``close`` so that the figure is what actually traded.
+    """
+    if "raw_close" in df.columns:
+        value = df["raw_close"] / df["split_factor"] * df["volume"]
+    else:
+        value = df["close"] * df["volume"]
+    return value.rolling(n, min_periods=n).mean()
 
 
 def event_gap(df: pd.DataFrame) -> pd.Series:

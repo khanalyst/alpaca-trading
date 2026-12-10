@@ -30,6 +30,7 @@ from .store import Store
 EVALUATION_START_KEY = "evaluation_start"
 VERDICTS_KEY = "evaluation_verdicts"
 BENCHMARK_CLOSES_KEY = "benchmark_closes"
+CALENDAR_SESSIONS_KEY = "calendar_sessions"     # broker sessions since the first close run
 MIN_SESSIONS_FOR_ALPHA = 60
 SAMPLE_WARNING = ("Sample-size warning: a few months of daily results cannot separate skill from "
                   "luck. Read these figures as a description of what happened, not as evidence "
@@ -228,11 +229,12 @@ def _trade_stats(rows: pd.DataFrame) -> dict[str, Any]:
 
 def journal_sessions(store: Store, until: date | None = None) -> list[str]:
     """Sessions the journal knows of: those with a close run, a close mark or
-    a benchmark close.  Without the broker calendar this is the best record of
-    which sessions there were."""
+    a benchmark close, and every broker-calendar session that a reconcile run
+    recorded, so that a session the service missed entirely is known too."""
     known = ({row["session_date"] for row in store.list_runs("close")}
              | {row["session_date"] for row in store.equity_closes()}
-             | set(store.get_state(BENCHMARK_CLOSES_KEY) or {}))
+             | set(store.get_state(BENCHMARK_CLOSES_KEY) or {})
+             | set(store.get_state(CALENDAR_SESSIONS_KEY) or []))
     return sorted(day for day in known if until is None or day <= until.isoformat())
 
 
@@ -345,7 +347,10 @@ def _verdict(store: Store, config: Config, months: int, spend: float, due: date,
                                "computed_on": today.isoformat(), "alpha_spend": spend}
     paired = _returns(store, until=due).dropna()
     verdict["sessions_without_mark"] = len(_sessions_without_mark(store, until=due))
-    if len(paired) >= 3:
+    # The same floor as the performance regression: a lag-5 Newey-West t on a
+    # handful of returns can be anything, so too few is inconclusive, not a test.
+    verdict["inconclusive"] = len(paired) < MIN_SESSIONS_FOR_ALPHA
+    if not verdict["inconclusive"]:
         fit = newey_west_alpha(paired["book"], paired["benchmark"], lag=5)
         t = fit["t_alpha"]
         p_value = 0.5 * math.erfc(t / math.sqrt(2.0)) if math.isfinite(t) else None
@@ -388,7 +393,9 @@ def evaluate(store: Store, config: Config, today: date) -> dict[str, Any]:
             "normal approximation) at or below that horizon's share of the 5% error budget: "
             + ", ".join(f"{months} months at {spend:g}"
                         for months, spend in zip(ev.horizons_months, ev.alpha_spend))
-            + ". Each horizon is computed once and never recomputed. The per-trade excess "
+            + f". A horizon with fewer than {MIN_SESSIONS_FOR_ALPHA} paired daily returns is "
+            "INCONCLUSIVE and does not pass. Each horizon is computed once and never "
+            "recomputed. The per-trade excess "
             "return (cluster t by ISO week of entry, sign-flip p-value) is reported alongside "
             "and does not decide anything.")
     started = store.get_state(EVALUATION_START_KEY)
@@ -416,9 +423,12 @@ def evaluate(store: Store, config: Config, today: date) -> dict[str, Any]:
             store.set_state(VERDICTS_KEY, stored)
         verdict = stored[str(months)]
         horizons.append({**verdict, "status": "decided"})
+        outcome = ("PASS" if verdict["passed"] else
+                   f"INCONCLUSIVE (fewer than {MIN_SESSIONS_FOR_ALPHA} paired sessions)"
+                   if verdict.get("inconclusive") else "NOT PASSED")
         lines.append(
             f"- {months} months (due {verdict['due']}, computed {verdict['computed_on']}): "
-            f"{'PASS' if verdict['passed'] else 'NOT PASSED'}. Alpha "
+            f"{outcome}. Alpha "
             f"{_fmt(None if verdict['alpha_annual'] is None else verdict['alpha_annual'] * 100, 2)}"
             f"% a year, t {_fmt(verdict['t_alpha'], 2)}, one-sided p {_fmt(verdict['p_value'], 4)} "
             f"against {verdict['alpha_spend']:g}, beta {_fmt(verdict['beta'], 2)}, "

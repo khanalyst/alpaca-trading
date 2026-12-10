@@ -21,6 +21,8 @@ jobs:
       - name: Install the locked runtime and the test runner
         run: python -m pip install --disable-pip-version-check -r requirements.lock.txt pytest
       - name: Compile and test
+        # The real-data replay check (tests/test_replay_e2e.py) needs a cache of
+        # public daily bars in BOOK_E2E_CACHE and is skipped here; run it locally.
         run: |
           python -m compileall -q book
           python -m pytest tests -q -p no:cacheprovider
@@ -33,4 +35,17 @@ jobs:
         run: docker build --build-arg BOOK_BUILD_COMMIT=${{ github.sha }} -t paper-book:ci .
       - name: The image loads its config and refuses a non-paper mode
         run: |
-          docker run --rm paper-book:ci python -c "from book.config import load_config; print(load_config('config.yaml').fingerprint())"
+          docker run --rm -i paper-book:ci python - <<'PY'
+          import yaml
+          from pathlib import Path
+          from book.config import ConfigError, from_mapping, load_config
+          print(load_config("config.yaml").fingerprint())
+          raw = yaml.safe_load(Path("config.yaml").read_text())
+          raw["mode"] = "live"
+          try:
+              from_mapping(raw, base=Path("."))
+          except ConfigError as exc:
+              print("refused:", exc)
+          else:
+              raise SystemExit("a live mode was accepted")
+          PY

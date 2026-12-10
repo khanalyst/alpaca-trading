@@ -33,10 +33,11 @@ from .alpaca import BrokerError
 from .config import Config
 from .interfaces import Broker, MarketData, Notifier
 from .models import (BAR_COLUMNS, NEW_YORK, UTC, AccountSnapshot, Action, BookPlan, Decision,
-                     Exposure, Group, Instrument, Lot, OrderIntent, Quote, RiskMode, SessionDay,
-                     Side, SleeveContext, SleeveOutput, to_jsonable)
+                     Exposure, Group, Instrument, Lot, OrderIntent, ProvisionalBar, Quote,
+                     RAW_COLUMNS, RiskMode, SessionDay, Side, SleeveContext, SleeveOutput,
+                     to_jsonable)
 from .portfolio import exposure, plan_book
-from .report import BENCHMARK_CLOSES_KEY, EVALUATION_START_KEY
+from .report import BENCHMARK_CLOSES_KEY, CALENDAR_SESSIONS_KEY, EVALUATION_START_KEY
 from .sim import SimBroker, SimMarketData, SimWorld
 from .sleeves import build_sleeves
 from .store import INTENT_STATUS, Store
@@ -49,12 +50,14 @@ CLOSE_RETRY = timedelta(seconds=60)            # pause before a failed close run
 RECONCILE_RETRY = timedelta(minutes=5)
 RECONCILE_GIVE_UP = timedelta(minutes=60)      # then closes are replaced by stand-ins
 CAT_MARGIN = timedelta(minutes=5)              # no catastrophe exit this close to open or decision
+BUSY_MONITOR_PASSES = 3                        # monitor passes lost to the lock before a warning
 CORPORATE_ACTION_MOVE = 0.35
 LOCK_FILE = "trader.lock"
 _PLAN_KEY = "close_plan"
 _FLAGS_KEY = "asset_flags"
 _MISMATCH_KEY = "monitor_mismatches"           # the last set of breaks the monitor reported
 _MISSED_KEY = "missed_close_alerted"           # sessions already alerted as missed
+_CAT_WITHHELD_KEY = "catastrophe_withheld"     # symbols whose catastrophe exit was alerted as withheld
 
 
 class RunAbort(RuntimeError):
@@ -160,6 +163,25 @@ class _Market:
     live: set[str]                      # symbols with a provisional bar today
 
 
+def _provisional_row(history: pd.DataFrame, bar: ProvisionalBar,
+                     stamp: pd.Timestamp) -> pd.DataFrame:
+    """Today's provisional bar as a one-row frame in the history's format.
+
+    Broker history has the plain bar columns only.  Public research history
+    (a replay) also carries ``RAW_COLUMNS``; today's row then takes
+    yesterday's split factor and yesterday's ratio of traded to adjusted
+    price, which is exact unless a split or dividend takes effect today.
+    """
+    values = [bar.open, bar.high, bar.low, bar.last, bar.volume]
+    columns = list(BAR_COLUMNS)
+    if "raw_close" in history.columns and len(history):
+        previous = history.iloc[-1]
+        values += [bar.last * previous["raw_close"] / previous["close"],
+                   previous["split_factor"]]
+        columns += list(RAW_COLUMNS)
+    return pd.DataFrame([values], index=pd.DatetimeIndex([stamp]), columns=columns, dtype=float)
+
+
 def _load_market(data: MarketData, broker: Broker, config: Config, session: SessionDay,
                  now: datetime, symbols: Sequence[str]) -> _Market:
     """Daily history with today's provisional bar appended as the last row."""
@@ -176,10 +198,7 @@ def _load_market(data: MarketData, broker: Broker, config: Config, session: Sess
             market.prices[symbol] = float(frame["close"].iloc[-1])
         bar = bars.get(symbol)
         if bar is not None:
-            row = pd.DataFrame([[bar.open, bar.high, bar.low, bar.last, bar.volume]],
-                               index=pd.DatetimeIndex([stamp]), columns=list(BAR_COLUMNS),
-                               dtype=float)
-            frame = pd.concat([frame, row])
+            frame = pd.concat([frame, _provisional_row(frame, bar, stamp)])
         market.frames[symbol] = frame
     for symbol, bar in bars.items():
         market.prices[symbol] = bar.last
@@ -253,7 +272,10 @@ def run_close(now: datetime, *, broker: Broker, data: MarketData, store: Store,
     if now > _close_deadline(session, config):
         _alert_missed_close(store, notifier, now, day,
                             f"It is {now.astimezone(NEW_YORK):%H:%M} New York, too late to decide "
-                            f"and send the orders of {day}. Nothing was sent.")
+                            f"and send the orders of {day}. "
+                            + ("Nothing was sent." if earlier is None else
+                               f"The close run stopped as '{earlier['status']}': orders it sent "
+                               "stand, nothing more is sent."))
         return {"status": "too_late", "session_date": day.isoformat()}
     run = store.start_run("close", day, config_fingerprint=config.fingerprint(),
                           code_version=code_version())
@@ -332,13 +354,13 @@ def _close_cycle(now: datetime, session: SessionDay, run_id: str, *, broker: Bro
     if plan is not None:
         plan, withheld = _recheck_resumed_plan(plan, store, broker, day, allowed, block_reason,
                                                frozen, shorts_allowed)
-        _alert_withheld_exits(store, notifier, now, withheld, frozen)
+        _alert_withheld_exits(store, notifier, now, withheld)
         with store.transaction():
             store.record_decisions(run_id, day, plan.decisions, market.quotes)
             store.set_state(_PLAN_KEY, {"run_id": run_id, "plan": to_jsonable(plan)})
     else:
         outputs, withheld = _evaluate_sleeves(config, day, market.frames, instruments, lots, frozen)
-        _warn_about_undecided_lots(store, notifier, now, lots, market, withheld, frozen)
+        _warn_about_undecided_lots(store, notifier, now, lots, market, withheld)
         plan = plan_book(
             session_date=day, outputs=outputs,
             sleeves={item.name: item for item in config.enabled_sleeves()}, open_lots=lots,
@@ -355,6 +377,11 @@ def _close_cycle(now: datetime, session: SessionDay, run_id: str, *, broker: Bro
     sent = execution.submit_plan(plan, broker=broker, store=store, run_id=run_id,
                                  session=session, now=now, quotes=market.quotes,
                                  execution_config=config.execution, notifier=notifier)
+    if sent.not_sent:
+        plan = replace(plan, decisions=tuple(
+            _skipped(item, "order_cap", "Skipped: the run reached max_orders_per_run.")
+            if item.symbol in sent.not_sent and item.action is not Action.SKIP else item
+            for item in plan.decisions))
     store.record_decisions(run_id, day, plan.decisions, market.quotes, sent.order_ids)
 
     # Tell the analyst and the operator.  Neither can fail the run.
@@ -374,6 +401,8 @@ def _close_cycle(now: datetime, session: SessionDay, run_id: str, *, broker: Bro
         unknown=list(sent.unknown), not_sent=list(sent.not_sent), moc_fallback=sent.moc_fallback,
         blocked_symbols=blocked, entries_block_reason=block_reason,
         exposure_after=to_jsonable(plan.exposure_after))
+    if sent.unknown:            # not completed: the service asks again and re-sends by id
+        summary["status"] = "pending"
     _beat(store, mode, now, {"cycle": "close", "session_date": day.isoformat()})
     missing = sum(1 for reason in blocked.values() if reason == "no_data")
     notifier.send("info", f"Close run {day}",
@@ -393,14 +422,17 @@ def _blocked_symbols(broker: Broker, store: Store, notifier: Notifier, now: date
     No entry without today's bar and a fresh quote, and none in a symbol that
     a catastrophe exit left today.  No order at all, exit or entry, in a
     symbol whose position does not reconcile, that has someone else's working
-    order, or that already has a working order of the book.
+    order, or that already has a working order of the book.  A symbol the
+    broker reports as not tradable has no data for a known reason and gets no
+    entry anyway (``not_tradable``), so it is not counted as missing data.
     """
-    blocked = {symbol: "no_data" for symbol in instruments
-               if symbol not in market.live or symbol not in market.quotes}
+    blocked = {symbol: "no_data" for symbol, item in instruments.items()
+               if item.tradable and (symbol not in market.live or symbol not in market.quotes)}
     if blocked:
-        level = "critical" if len(blocked) == len(instruments) else "warning"
+        tradable = sum(1 for item in instruments.values() if item.tradable)
+        level = "critical" if len(blocked) == tradable else "warning"
         _say(store, notifier, now, level, "no_data", "Market data missing",
-             f"{len(blocked)} of {len(instruments)} symbols have no bar today or no fresh quote "
+             f"{len(blocked)} of {tradable} tradable symbols have no bar today or no fresh quote "
              f"and get no entry: {', '.join(sorted(blocked))}.", key=f"no-data-{day}")
     blocked.update({row["symbol"]: "catastrophe_exit_today" for row in store.orders(day)
                     if execution.order_kind(row["client_order_id"]) == execution.CAT_KIND})
@@ -427,7 +459,7 @@ def _blocked_symbols(broker: Broker, store: Store, notifier: Notifier, now: date
         _say(store, notifier, now, "critical", "unreconciled_position",
              "Positions do not reconcile",
              f"{lines}. New entries are blocked for this run and lots in these symbols are not "
-             "exited automatically; use `adopt` after checking the account.",
+             "exited at the close; use `adopt` after checking the account.",
              key=f"unreconciled-{day}")
     blocked.update(frozen)
     return blocked, frozen
@@ -435,70 +467,75 @@ def _blocked_symbols(broker: Broker, store: Store, notifier: Notifier, now: date
 
 def _evaluate_sleeves(config: Config, day: date, frames: Mapping[str, pd.DataFrame],
                       instruments: Mapping[str, Instrument], lots: Sequence[Lot],
-                      frozen: Mapping[str, str]) -> tuple[dict[str, SleeveOutput], list[str]]:
+                      frozen: Mapping[str, str]) -> tuple[dict[str, SleeveOutput], dict[str, str]]:
     """Each sleeve decides on its own lots.  Exits in frozen symbols are
-    withheld (returned as lot ids) instead of being planned."""
+    withheld (returned as lot id -> reason) instead of being planned."""
     outputs: dict[str, SleeveOutput] = {}
-    withheld: list[str] = []
+    withheld: dict[str, str] = {}
     for sleeve in build_sleeves(config):
         own = tuple(lot for lot in lots if lot.sleeve == sleeve.name)
         output = sleeve.evaluate(SleeveContext(day, frames, instruments, own))
-        withheld += [item.lot_id for item in output.exits if item.symbol in frozen]
+        withheld.update({item.lot_id: frozen[item.symbol] for item in output.exits
+                         if item.symbol in frozen})
         outputs[sleeve.name] = replace(output, exits=tuple(
             item for item in output.exits if item.symbol not in frozen))
     return outputs, withheld
 
 
 def _warn_about_undecided_lots(store: Store, notifier: Notifier, now: datetime,
-                               lots: Sequence[Lot], market: _Market, withheld: Sequence[str],
-                               frozen: Mapping[str, str]) -> None:
+                               lots: Sequence[Lot], market: _Market,
+                               withheld: Mapping[str, str]) -> None:
     blind = sorted({lot.symbol for lot in lots if lot.symbol not in market.live})
     if blind:
         store.log_event("warning", "no_data_for_held_symbol",
                         f"No bar today for held symbol(s) {', '.join(blind)}; their lots cannot "
                         "be judged and produce no exit this session.", ts=now)
-    _alert_withheld_exits(store, notifier, now, withheld, frozen)
+    _alert_withheld_exits(store, notifier, now, withheld)
 
 
 def _alert_withheld_exits(store: Store, notifier: Notifier, now: datetime,
-                          withheld: Sequence[str], frozen: Mapping[str, str]) -> None:
+                          withheld: Mapping[str, str]) -> None:
+    """``withheld`` maps each lot id to the reason its exit was not sent."""
     if withheld:
         _say(store, notifier, now, "critical", "exit_withheld", "Exit withheld",
-             f"Lots {', '.join(withheld)} were due to exit but their symbols are frozen "
-             f"({', '.join(sorted(set(frozen.values())))}). They are left for the operator.")
+             "These lots were due to exit but no order was sent: "
+             + "; ".join(f"{lot_id} ({reason})" for lot_id, reason in withheld.items())
+             + ". They are left for the operator.")
 
 
-def _skipped(item: Decision, reason: str) -> Decision:
+def _skipped(item: Decision, reason: str, detail: str = "") -> Decision:
     return replace(item, action=Action.SKIP, qty=0, reason=reason,
-                   detail=f"Skipped when the run resumed: {reason}.")
+                   detail=detail or f"Skipped when the run resumed: {reason}.")
 
 
 def _recheck_resumed_plan(plan: BookPlan, store: Store, broker: Broker, day: date,
                           allowed: bool, block_reason: str, frozen: Mapping[str, str],
-                          shorts_allowed: bool) -> tuple[BookPlan, list[str]]:
+                          shorts_allowed: bool) -> tuple[BookPlan, dict[str, str]]:
     """Filter a journalled plan through the state of this attempt.
 
-    An order the broker already holds stands as it is.  Otherwise nothing is
-    sent in a frozen symbol (its exits are withheld for the operator), an
-    entry that the risk mode or the account no longer allows becomes a skip,
-    and each symbol's order is netted again from what is left.  When an unsent
-    intent already holds the new order's id with other shares, the symbol is
-    withheld too: an id is never reused for a different order.  Returns the
-    plan and the lot ids of the withheld exits.
+    An order the broker already holds, or has answered, under the id that
+    stands for the symbol (the last one journalled: a cls order retired for
+    its ``-r1`` does not count) stands as it is.  Otherwise nothing is sent in
+    a frozen symbol (its exits are withheld for the operator), an entry that
+    the risk mode or the account no longer allows becomes a skip, and each
+    symbol's order is netted again from what is left.  An order netted again
+    replaces an unsent intent under the next retry id when sending.  Only when
+    the earlier order may still reach the broker (its submission went
+    unanswered) or the broker already holds one under that side is the symbol
+    withheld.  Returns the plan and the withheld exits (lot id -> reason).
     """
     rows = {row["client_order_id"]: row for row in store.orders(day)}
 
-    def ids(symbol: str, side: str) -> list[str]:
-        return [execution.client_order_id(day, execution.CLOSE_KIND, symbol, side, retry)
-                for retry in (0, 1)]
+    def live(symbol: str, side: str) -> str | None:
+        taken = [key for key in execution.close_order_ids(day, symbol, side) if key in rows]
+        return taken[-1] if taken else None
 
-    def at_broker(order: OrderIntent) -> bool:
-        return any(key in rows and (rows[key]["status"] != INTENT_STATUS
-                                    or broker.get_order(key) is not None)
-                   for key in ids(order.symbol, order.side))
+    def answered(key: str) -> bool:
+        return rows[key]["status"] != INTENT_STATUS or broker.get_order(key) is not None
 
     original = {order.symbol: order for order in plan.orders}
-    standing = {symbol for symbol, order in original.items() if at_broker(order)}
+    standing = {symbol for symbol, order in original.items()
+                if (key := live(symbol, order.side)) is not None and answered(key)}
 
     def judged(item: Decision) -> Decision | None:
         if item.action is Action.SKIP or item.symbol in standing:
@@ -512,8 +549,8 @@ def _recheck_resumed_plan(plan: BookPlan, store: Store, broker: Broker, day: dat
             return _skipped(item, f"entries_blocked:{block_reason}")
         return item
 
-    withheld = [item.lot_id or "" for item in plan.decisions
-                if item.action is Action.EXIT and judged(item) is None]
+    withheld = {item.lot_id or "": f"symbol frozen: {frozen.get(item.symbol, '')}"
+                for item in plan.decisions if item.action is Action.EXIT and judged(item) is None}
     decisions = [found for item in plan.decisions if (found := judged(item)) is not None]
     orders = [original[symbol] for symbol in sorted(standing)]
     for symbol in sorted({item.symbol for item in decisions} - standing):
@@ -528,8 +565,12 @@ def _recheck_resumed_plan(plan: BookPlan, store: Store, broker: Broker, day: dat
             continue                    # nothing left, or an internal cross
         order = OrderIntent(symbol, "buy" if net > 0 else "sell", abs(net), parts[0].ref_price,
                             parts)
-        if any(key in rows for key in ids(symbol, order.side)):
-            withheld += [item.lot_id or "" for item in parts if item.action is Action.EXIT]
+        key = live(symbol, order.side)
+        if key is not None and (answered(key) or execution.unknown_outcome(store, key)):
+            reason = (f"the earlier order {key} for other shares "
+                      + ("is at the broker" if answered(key) else "may still reach the broker"))
+            withheld.update({item.lot_id or "": reason for item in parts
+                             if item.action is Action.EXIT})
             decisions = [_skipped(item, "withheld_on_resume")
                          if item.symbol == symbol and item.action is not Action.SKIP else item
                          for item in decisions
@@ -550,15 +591,16 @@ def _official_closes(data: MarketData, symbols: Sequence[str], day: date) -> dic
             if stamp in frame.index}
 
 
-def _last_known(data: MarketData, symbols: Sequence[str], session: SessionDay,
-                now: datetime) -> dict[str, float]:
-    """Stand-in closing prices: the session's last trade, else the latest
-    earlier close."""
-    day = session.session_date
-    out = {symbol: float(frame["close"].iloc[-1]) for symbol, frame in data.daily_bars(
-        symbols, day - timedelta(days=10), day).items() if len(frame)}
-    out.update({symbol: bar.last for symbol, bar in data.session_bars(symbols, session,
-                                                                      now).items()})
+def _last_known(data: MarketData, symbols: Sequence[str], day: date) -> dict[str, float]:
+    """Stand-in closing prices: the latest daily close on or before the
+    session.  Minute bars and quotes are not used: read after the close, or
+    days later in a catch-up, they would carry prices from after the session."""
+    stamp = pd.Timestamp(day)
+    out = {}
+    for symbol, frame in data.daily_bars(symbols, day - timedelta(days=10), day).items():
+        frame = frame[frame.index <= stamp]
+        if len(frame):
+            out[symbol] = float(frame["close"].iloc[-1])
     return out
 
 
@@ -572,7 +614,7 @@ def run_reconcile(now: datetime, *, broker: Broker, data: MarketData, store: Sto
     called again until every order of the session is terminal.  While the
     benchmark's official close is not published yet it records nothing and
     answers ``waiting_for_official_close``; 60 minutes after the close it
-    stops waiting and uses each symbol's last known price instead.
+    stops waiting and uses each symbol's latest earlier close instead.
     ``session_date`` reconciles an earlier session (catch-up after downtime).
     """
     session = session_on(broker, session_date or now.astimezone(NEW_YORK).date())
@@ -595,7 +637,7 @@ def run_reconcile(now: datetime, *, broker: Broker, data: MarketData, store: Sto
         return {"status": "waiting_for_official_close", "session_date": day.isoformat()}
     stand_ins = sorted(set(symbols) - set(closes))
     if stand_ins:
-        closes = {**_last_known(data, stand_ins, session, now), **closes}
+        closes = {**_last_known(data, stand_ins, day), **closes}
     run = store.start_run("reconcile", day, config_fingerprint=config.fingerprint(),
                           code_version=code_version())
     try:
@@ -605,7 +647,7 @@ def run_reconcile(now: datetime, *, broker: Broker, data: MarketData, store: Sto
         _log_failure("reconcile run", exc)
         store.finish_run(run["run_id"], "failed", f"{type(exc).__name__}: {exc}")
         _say(store, notifier, now, "critical", "reconcile_run_failed", "Reconcile run failed",
-             f"{type(exc).__name__}: {exc}. It will be retried.")
+             f"{type(exc).__name__}: {exc}. It will be retried.", key=f"reconcile-failed-{day}")
         return {"status": "failed", "session_date": day.isoformat(), "error": str(exc)}
 
 
@@ -643,6 +685,13 @@ def _reconcile_cycle(now: datetime, session: SessionDay, run_id: str,
     current = not any(item.open <= now for item in following)
     marks = store.get_state(BENCHMARK_CLOSES_KEY) or {}
     store.set_state(BENCHMARK_CLOSES_KEY, {**marks, day.isoformat(): closes.get(benchmark)})
+    # Every broker session since the first close run, so that the reports see
+    # a session the service missed entirely and leave out returns across it.
+    first = store.list_runs("close")
+    since = date.fromisoformat(first[0]["session_date"]) if first else day
+    sessions = [item.session_date for item in broker.calendar(since, day)]
+    store.set_state(CALENDAR_SESSIONS_KEY, sorted(
+        set(store.get_state(CALENDAR_SESSIONS_KEY) or []) | {item.isoformat() for item in sessions}))
     if current:
         store.record_equity(now, day, "close", account, book)
         for change in risk.evaluate(store, account, day, config.risk):
@@ -662,8 +711,8 @@ def _reconcile_cycle(now: datetime, session: SessionDay, run_id: str,
              f"{order_id}: {reason}")
     if stand_ins:
         _say(store, notifier, now, "warning", "stand_in_close", "No official close",
-             f"{', '.join(stand_ins)} had no official close for {day}; the last known price "
-             "was used to book and mark them.", key=f"stand-in-{day}")
+             f"{', '.join(stand_ins)} had no official close for {day}; the latest earlier "
+             "close was used to book and mark them.", key=f"stand-in-{day}")
 
     still_open = [row["lot_id"] for row in store.decisions(day)
                   if row["action"] == Action.EXIT.value and row["lot_id"]
@@ -677,20 +726,21 @@ def _reconcile_cycle(now: datetime, session: SessionDay, run_id: str,
         "mismatches": [to_jsonable(item) for item in mismatches],
         "stand_in_closes": list(stand_ins),
         "equity": account.equity if current else None, "risk_mode": mode.value}
+    _beat(store, mode, now, {"cycle": "reconcile", "session_date": day.isoformat()})
+    if settled.pending:
+        return summary
+    # Written once, by the pass that completes the session: the analyst reads
+    # each close packet once, so a packet with orders still working would
+    # stand in its reports for a state the next pass corrects.
     try:
-        first = store.list_runs("close")
-        since = date.fromisoformat(first[0]["session_date"]) if first else day
         packet_account, packet_book = (account, book) if current else _close_mark(store, day)
         outbox.write_close_packet(
             store, session_date=day, generated_at=now, run_id=run_id, risk_mode=mode,
             account=packet_account, exposure=packet_book, prices=closes, mismatches=mismatches,
-            sessions=[item.session_date for item in broker.calendar(since, day)])
+            sessions=sessions)
     except Exception as exc:  # noqa: BLE001 - observability fails open
         _say(store, notifier, now, "warning", "outbox_failed", "Close packet not written",
              f"{type(exc).__name__}: {exc}")
-    _beat(store, mode, now, {"cycle": "reconcile", "session_date": day.isoformat()})
-    if settled.pending:
-        return summary
     store.finish_run(run_id, "completed", json.dumps(summary))
     notifier.send("warning" if still_open or settled.problems else "info", f"Reconciled {day}",
                   f"{len(opened)} lots opened, {len(closed)} closed, equity "
@@ -733,13 +783,12 @@ def run_monitor(now: datetime, *, broker: Broker, data: MarketData, store: Store
     store.record_equity(now, day, "intraday", account, exposure(lots, prices, account.equity))
 
     rejected = _find_rejected_orders(broker, store, notifier, now, day)
-    # Reconcile before any exit: a lot in a symbol that does not reconcile is
-    # never exited automatically, because its exit could open a position.
+    # A break is reported before any exit.  An exit in a symbol that does not
+    # reconcile is still sent when the broker holds at least the lots' shares
+    # on their side (``submit_exits`` checks), because it cannot open a position.
     mismatches = execution.reconcile_positions(store, broker, include_unsettled=True, since=day)
     _report_mismatch_changes(store, notifier, now, day, mismatches)
-    untrusted = {item.symbol for item in mismatches}
-    exits = _catastrophe_exits(now, session, run["run_id"],
-                               [lot for lot in lots if lot.symbol not in untrusted], prices, mode,
+    exits = _catastrophe_exits(now, session, run["run_id"], lots, prices, mode,
                                broker=broker, store=store, notifier=notifier, config=config)
     if exits:
         book_intraday_fills()
@@ -765,8 +814,9 @@ def _report_mismatch_changes(store: Store, notifier: Notifier, now: datetime, da
     if mismatches:
         _say(store, notifier, now, "warning", "unreconciled_position", "Positions do not reconcile",
              ", ".join(f"{item.symbol} (journal {item.journal_qty}, broker {item.broker_qty})"
-                       for item in mismatches) + ". Lots in these symbols get no catastrophe "
-             "exit; use `adopt` after checking the account.")
+                       for item in mismatches) + ". A catastrophe exit in these symbols is sent "
+             "only if the broker holds at least the lots' shares; use `adopt` after checking "
+             "the account.")
 
 
 def _find_rejected_orders(broker: Broker, store: Store, notifier: Notifier, now: datetime,
@@ -790,27 +840,60 @@ def _catastrophe_exits(now: datetime, session: SessionDay, run_id: str, lots: Se
                        store: Store, notifier: Notifier, config: Config) -> list[str]:
     """Market day orders for lots that have moved against their entry by the
     group's threshold.  Never when killed, never near the open or the close
-    run, never in a symbol that already has a working order."""
+    run, never in a symbol that already has a working order.  Returns the ids
+    of the orders sent.  A lot past its threshold that gets no order (someone
+    else's working order, the broker's position, the session's retries used
+    up) is alerted once per symbol and session."""
     lead = timedelta(minutes=config.execution.decision_minutes_before_close)
     in_window = session.open + CAT_MARGIN <= now <= session.close - lead - CAT_MARGIN
     if not risk.orders_allowed(mode) or not in_window or not lots:
         return []
     instruments = _instruments(broker, store, config, session.session_date)
     hits = risk.catastrophe_exits(lots, prices, instruments, config.risk)
-    busy = {order.symbol for order in broker.open_orders()}
+    moves = {lot.lot_id: move for lot, move in hits}
+    working = broker.open_orders()
+    own_exit = {order.symbol for order in working
+                if execution.order_kind(order.client_order_id) == execution.CAT_KIND}
+    busy = {order.symbol for order in working}
     due = [lot for lot, _ in hits if lot.symbol not in busy]
-    if not due:
-        return []
+    withheld = {lot.symbol: "another order is working in the symbol" for lot, _ in hits
+                if lot.symbol in busy - own_exit}
     sent = execution.submit_exits(due, kind=execution.CAT_KIND, reason="catastrophe_exit",
                                   broker=broker, store=store, run_id=run_id, session=session,
-                                  now=now, prices=prices)
-    moves = {lot.lot_id: move for lot, move in hits}
-    _say(store, notifier, now, "critical", "catastrophe_exit", "Catastrophe exit",
-         "; ".join(f"{lot.symbol} {lot.side.value} {lot.qty} is {moves[lot.lot_id] * 100:.1f}% "
-                   "against its entry" for lot in due)
-         + ". Orders: " + ", ".join(f"{order_id} {status}" + (f" ({reason})" if reason else "")
-                                    for order_id, status, reason in sent))
-    return [order_id for order_id, _, _ in sent]
+                                  now=now, prices=prices) if due else []
+    # submit_exits answers once per symbol, in symbol order.
+    results = dict(zip(sorted({lot.symbol for lot in due}), sent))
+    withheld.update({symbol: reason for symbol, (_, status, reason) in results.items()
+                     if status == "not_sent"})
+    placed = {symbol: item for symbol, item in results.items() if item[1] != "not_sent"}
+    if placed:
+        _say(store, notifier, now, "critical", "catastrophe_exit", "Catastrophe exit",
+             "; ".join(f"{lot.symbol} {lot.side.value} {lot.qty} is "
+                       f"{moves[lot.lot_id] * 100:.1f}% against its entry" for lot in due
+                       if lot.symbol in placed)
+             + ". Orders: " + ", ".join(f"{order_id} {status}" + (f" ({reason})" if reason else "")
+                                        for order_id, status, reason in placed.values()))
+    _alert_withheld_catastrophes(store, notifier, now, session.session_date, withheld,
+                                 [(lot, moves[lot.lot_id]) for lot, _ in hits])
+    return [order_id for order_id, _, _ in placed.values()]
+
+
+def _alert_withheld_catastrophes(store: Store, notifier: Notifier, now: datetime, day: date,
+                                 withheld: Mapping[str, str],
+                                 hits: Sequence[tuple[Lot, float]]) -> None:
+    """One critical alert per symbol and session for lots past their
+    catastrophe threshold that get no exit order."""
+    seen = store.get_state(_CAT_WITHHELD_KEY) or {}
+    done = seen.get("symbols", []) if seen.get("session") == day.isoformat() else []
+    new = sorted(set(withheld) - set(done))
+    if not new:
+        return
+    store.set_state(_CAT_WITHHELD_KEY, {"session": day.isoformat(), "symbols": [*done, *new]})
+    _say(store, notifier, now, "critical", "catastrophe_withheld", "Catastrophe exit withheld",
+         "; ".join(f"{lot.lot_id} is {move * 100:.1f}% against its entry and was not exited: "
+                   f"{withheld[lot.symbol]}" for lot, move in hits if lot.symbol in new)
+         + ". Check the account and close it by hand if needed.",
+         key=f"cat-withheld-{day}-{'-'.join(new)}")
 
 
 def _warn_about_large_moves(data: MarketData, store: Store, notifier: Notifier, now: datetime,
@@ -864,10 +947,15 @@ def tick(now: datetime, state: dict[str, Any], *, broker: Broker, data: MarketDa
     if state.get("day") != day:                 # first step of a (New York) day, or a restart
         state.clear()
         state.update(day=day, session=todays_session(broker, now))
-    if state.get("caught_up") != day:           # until the start-up work has once succeeded
-        _check_clock(broker, store, notifier, now)
-        _catch_up(now, day, cycle, deps)
-        state["caught_up"] = day
+    tried = state.get("catch_up_at")
+    if state.get("caught_up") != day and (tried is None or now - tried >= RECONCILE_RETRY):
+        # Until every catch-up reconcile has once run to an answer: one that
+        # found the journal locked or failed is tried again five minutes later.
+        if tried is None:
+            _check_clock(broker, store, notifier, now)
+        state["catch_up_at"] = now
+        if _catch_up(now, day, cycle, deps):
+            state["caught_up"] = day
     session: SessionDay | None = state["session"]
     ex, schedule = config.execution, config.schedule
 
@@ -875,7 +963,13 @@ def tick(now: datetime, state: dict[str, Any], *, broker: Broker, data: MarketDa
         last = state.get("monitor_at")
         if last is None or (now - last).total_seconds() >= schedule.monitor_interval_seconds:
             state["monitor_at"] = state["heartbeat_at"] = now
-            cycle("monitor", lambda: run_monitor(now, **deps))
+            busy = cycle("monitor", lambda: run_monitor(now, **deps)) == "busy"
+            state["monitor_busy"] = state.get("monitor_busy", 0) + 1 if busy else 0
+            if state["monitor_busy"] == BUSY_MONITOR_PASSES:
+                _say(store, notifier, now, "warning", "monitor_busy", "Monitor blocked",
+                     f"{BUSY_MONITOR_PASSES} monitor passes in a row found the journal locked by "
+                     "another process: no catastrophe exit is checked meanwhile.",
+                     key=f"monitor-busy-{day}")
         lead = (ex.decision_minutes_before_close if ex.style == "moc"
                 else ex.limit_minutes_before_close)
         tried = state.get("close_at")
@@ -883,8 +977,16 @@ def tick(now: datetime, state: dict[str, Any], *, broker: Broker, data: MarketDa
                 and (tried is None or now - tried >= CLOSE_RETRY)
                 and not _completed(store, "close", day)):
             state["close_at"] = now
-            if cycle("close", lambda: run_close(now, **deps)) == "too_late":
+            status = cycle("close", lambda: run_close(now, **deps))
+            if status == "too_late":
                 state["close_over"] = True
+            elif status == "busy" and not state.get("close_busy_alerted"):
+                state["close_busy_alerted"] = True
+                _say(store, notifier, now, "critical", "close_busy", "Close run blocked",
+                     f"Another process holds the journal lock, so the close run of {day} cannot "
+                     "start. It is tried again every minute until "
+                     f"{_close_deadline(session, config).astimezone(NEW_YORK):%H:%M} New York; "
+                     "finish or stop the other command.", key=f"close-busy-{day}")
     elif session is not None and now >= session.close:
         if not state.get("close_over") and not _completed(store, "close", day):
             state["close_over"] = True
@@ -925,21 +1027,25 @@ def _check_clock(broker: Broker, store: Store, notifier: Notifier, now: datetime
 
 
 def _catch_up(now: datetime, day: date, cycle: Callable[[str, Callable[[], dict]], str],
-              deps: Mapping[str, Any]) -> None:
+              deps: Mapping[str, Any]) -> bool:
     """Start-up work for the last ten days: reconcile every session that has
     orders or a close run but no completed reconcile, and alert once for every
-    session since the first close run that has no completed close run."""
+    session since the first close run that has no completed close run.
+    False when a reconcile found the journal locked or failed: try again."""
     store: Store = deps["store"]
     first = store.list_runs("close")
+    done = True
     for earlier in deps["broker"].calendar(day - timedelta(days=10), day - timedelta(days=1)):
         past = earlier.session_date
         if (store.get_run("close", past) or store.orders(past)) \
                 and not _completed(store, "reconcile", past):
-            cycle("catch_up_reconcile",
-                  lambda past=past: run_reconcile(now, session_date=past, **deps))
+            status = cycle("catch_up_reconcile",
+                           lambda past=past: run_reconcile(now, session_date=past, **deps))
+            done = done and status not in ("busy", "error", "failed")
         if first and past.isoformat() >= first[0]["session_date"] \
                 and not _completed(store, "close", past):
             _alert_missed_close(store, deps["notifier"], now, past)
+    return done
 
 
 def _alert_missed_close(store: Store, notifier: Notifier, now: datetime, day: date,

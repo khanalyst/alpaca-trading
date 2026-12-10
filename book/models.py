@@ -26,6 +26,10 @@ NEW_YORK = ZoneInfo("America/New_York")
 UTC = ZoneInfo("UTC")
 
 BAR_COLUMNS = ("open", "high", "low", "close", "volume")
+# Extra columns of public research bars (``book.public_data``): the price the
+# share actually traded at, and the product of the later splits that the
+# source's volume is scaled by.  Broker frames never carry them.
+RAW_COLUMNS = ("raw_close", "split_factor")
 
 
 class Side(str, Enum):
@@ -205,7 +209,6 @@ OPEN_ORDER_STATUSES = frozenset({
     "new", "accepted", "pending_new", "partially_filled", "accepted_for_bidding",
     "pending_cancel", "pending_replace", "held", "calculated", "done_for_day",
 })
-FAILED_ORDER_STATUSES = frozenset({"rejected", "canceled", "expired", "suspended", "stopped"})
 
 
 @dataclass(frozen=True)

@@ -451,10 +451,16 @@ def test_an_unsent_cls_intent_resumed_after_the_cutoff_becomes_a_limit_order(env
     assert not execution.moc_unsupported(env.store, D1)         # the account refused nothing
 
 
+class Unanswering(SimBroker):
+    """Never answers a submission, and never places the order."""
+
+    def submit(self, request):
+        raise BrokerUnavailable("no answer")
+
+
 def test_an_unanswered_submission_stays_an_intent_and_is_resolved_at_settlement(env):
     now = env.go(D1, 15, 44)
-    broker = FlakyBroker(env.world, after=False, error=BrokerUnavailable)
-    result = submit(env, plan_of(D1, [enter("QQQ", 10, 50.0)]), now, broker=broker)
+    result = submit(env, plan_of(D1, [enter("QQQ", 10, 50.0)]), now, broker=Unanswering(env.world))
     assert result.unknown == ("bk-20260105-close-QQQ-b",)
     assert env.store.orders(D1)[0]["status"] == "intent"
     done = settle(env, D1, env.go(D1, 16, 20))
@@ -687,3 +693,130 @@ def test_an_exit_never_sells_more_than_the_broker_holds(env):
     assert [(order_id, status) for order_id, status, _ in sent] == [
         ("bk-20260106-flat-AAPL-s", "not_sent"), ("bk-20260106-flat-XLF-b", "not_sent")]
     assert env.world.orders == {} and env.store.orders(D2) == []
+
+
+# --------------------------------------------------------------------------
+# Regressions from the second review
+# --------------------------------------------------------------------------
+
+class Dies(SimBroker):
+    """The process dies at every submission: nothing reaches the broker."""
+
+    def submit(self, request):
+        raise RuntimeError("process killed")
+
+
+def test_an_order_netted_again_on_resume_replaces_the_unsent_intent(env):
+    now = env.go(D2, 15, 44)
+    lot = held_lot(env, "SPY", 100, price=101.0)
+    plan = plan_of(D2, [leave(lot, 102.0), enter("SPY", 30, 102.0, sleeve="index_weak_close")])
+    with pytest.raises(RuntimeError):
+        submit(env, plan, now, broker=Dies(env.world))
+    # On resume the entry is no longer allowed: the exit alone is sent.
+    exit_only = plan_of(D2, [leave(lot, 102.0)])
+    result = submit(env, exit_only, env.go(D2, 15, 45))
+    assert result.order_ids == {"SPY": "bk-20260106-close-SPY-s-r1"} and not result.moc_fallback
+    assert {key: (o.qty, o.time_in_force) for key, o in env.world.orders.items()} == {
+        "bk-20260106-close-SPY-s-r1": (100, "cls")}
+    rows = {row["client_order_id"]: row for row in env.store.orders(D2)}
+    stale = rows["bk-20260106-close-SPY-s"]
+    assert (stale["status"], stale["reject_reason"]) == (
+        "canceled", "superseded on resume by an order netted again") and stale["settled_at"]
+    done = settle(env, D2, env.go(D2, 16, 20))
+    assert [item.lot_id for item in done.closed] == [lot.lot_id] and not done.problems
+
+
+@pytest.mark.parametrize("reason", ["unsupported order type", "TIF not allowed for this account",
+                                    "closing orders are not accepted after 15:50"])
+def test_a_cls_exit_refused_for_an_unknown_reason_falls_back_to_a_limit(env, reason):
+    now = env.go(D1, 15, 44)
+    lot = held_lot(env, "XLF", 50)
+    env.world.reject_next("XLF", reason)
+    result = submit(env, plan_of(D1, [leave(lot, 40.0)]), now)
+    assert result.order_ids == {"XLF": "bk-20260105-close-XLF-s-r1"} and result.moc_fallback
+    assert result.rejected == () and "Exit not sent" not in env.notifier.titles()
+
+
+@pytest.mark.parametrize("reason", ["insufficient qty available for order",
+                                    "potential wash trade detected. use complex orders"])
+def test_a_cls_exit_refused_for_the_order_itself_is_rejected_and_alerted(env, reason):
+    now = env.go(D1, 15, 44)
+    lot = held_lot(env, "XLF", 50)
+    env.world.reject_next("XLF", reason)
+    result = submit(env, plan_of(D1, [leave(lot, 40.0)]), now)
+    assert result.rejected == (("bk-20260105-close-XLF-s", reason),) and not result.moc_fallback
+    assert len(env.world.orders) == 0
+    level, title, body = env.notifier.sent[-1]
+    assert (level, title) == ("critical", "Exit not sent") and lot.lot_id in body
+
+
+def test_an_entry_refused_for_an_unknown_reason_is_still_a_plain_rejection(env):
+    env.world.reject_next("QQQ", "unsupported order type")
+    result = submit(env, plan_of(D1, [enter("QQQ", 10, 50.0)]), env.go(D1, 15, 44))
+    assert result.rejected == (("bk-20260105-close-QQQ-b", "unsupported order type"),)
+    assert len(env.world.orders) == 0 and "Exit not sent" not in env.notifier.titles()
+
+
+class LosesFirst(SimBroker):
+    """The first submission times out and never reaches the broker."""
+
+    def submit(self, request):
+        if not getattr(self, "lost", False):
+            self.lost = True
+            raise BrokerUnavailable("read timed out")
+        return super().submit(request)
+
+
+def test_an_unanswered_exit_is_looked_up_and_sent_again_in_the_same_pass(env):
+    now = env.go(D1, 15, 44)
+    lot = held_lot(env, "XLF", 50)
+    result = submit(env, plan_of(D1, [leave(lot, 40.0)]), now,
+                    broker=LosesFirst(env.world))
+    assert result.unknown == () and result.accepted == ("bk-20260105-close-XLF-s",)
+    assert list(env.world.orders) == ["bk-20260105-close-XLF-s"]
+
+
+def test_an_exit_still_unanswered_after_the_pass_is_a_critical_alert(env):
+    now = env.go(D1, 15, 44)
+    lot = held_lot(env, "XLF", 50)
+    result = submit(env, plan_of(D1, [leave(lot, 40.0)]), now,
+                    broker=Unanswering(env.world))
+    assert result.unknown == ("bk-20260105-close-XLF-s",)
+    level, title, body = env.notifier.sent[-1]
+    assert (level, title) == ("critical", "Exit not sent") and lot.lot_id in body
+
+
+class ClockFailsAfterRefusal(SimBroker):
+    """The broker's clock cannot be read once an order has been refused."""
+
+    def submit(self, request):
+        try:
+            return super().submit(request)
+        except BrokerRejected:
+            self.broken = True
+            raise
+
+    def clock(self):
+        if getattr(self, "broken", False):
+            raise BrokerUnavailable("clock endpoint timed out")
+        return super().clock()
+
+
+def test_an_unreadable_clock_after_a_refusal_is_not_taken_for_the_cutoff(env):
+    env.world.reject_next("QQQ", "account is not allowed to short")
+    result = submit(env, plan_of(D1, [enter("QQQ", 10, 50.0, Side.SHORT)]), env.go(D1, 15, 44),
+                    broker=ClockFailsAfterRefusal(env.world))
+    assert result.rejected == (("bk-20260105-close-QQQ-s", "account is not allowed to short"),)
+    assert not result.moc_fallback and len(env.world.orders) == 0
+
+
+class NoClock(SimBroker):
+    def clock(self):
+        raise BrokerUnavailable("clock endpoint timed out")
+
+
+def test_an_unreadable_clock_inside_the_window_still_sends_cls_and_warns(env):
+    result = submit(env, plan_of(D1, [enter("QQQ", 10, 50.0)]), env.go(D1, 15, 44),
+                    broker=NoClock(env.world))
+    assert [(o.type, o.time_in_force) for o in env.world.orders.values()] == [("market", "cls")]
+    assert result.accepted and env.notifier.titles("warning") == ["Broker clock unreadable"]

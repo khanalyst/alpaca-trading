@@ -220,6 +220,18 @@ def test_credentials_from_environment_or_secrets_file(tmp_path):
         AlpacaMarketData(CONFIG).latest_quotes(["SPY"])
 
 
+def test_an_unreadable_secrets_file_says_who_needs_read_access(tmp_path, monkeypatch):
+    secrets = tmp_path / "broker.env"
+    secrets.write_text(f"ALPACA_API_KEY={KEY}\nALPACA_SECRET_KEY={SECRET}\n")
+
+    def denied(self, *args, **kwargs):
+        raise PermissionError(13, "Permission denied")
+
+    monkeypatch.setattr(adapter.Path, "read_text", denied)
+    with pytest.raises(CredentialsError, match="permission denied for user id .*chgrp 10001"):
+        load_credentials({"ALPACA_SECRETS_FILE": str(secrets)})
+
+
 def test_credentials_never_appear_in_repr_or_logs(caplog):
     caplog.set_level(logging.DEBUG)
     env = {"ALPACA_API_KEY": KEY, "ALPACA_SECRET_KEY": SECRET}

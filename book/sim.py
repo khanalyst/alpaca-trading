@@ -27,8 +27,10 @@ from .models import (BAR_COLUMNS, NEW_YORK, AccountSnapshot, BrokerOrder, Broker
 
 class SimWorld:
     """Shared state of one simulation.  ``bars`` maps symbol to a daily
-    DataFrame in the contract format; the session calendar is the index of
-    ``calendar_symbol`` (09:30 to 16:00 New York, 13:00 on ``early_closes``)."""
+    DataFrame in the contract format; extra columns after the first five (the
+    ``RAW_COLUMNS`` of public research bars) are handed on by ``daily_bars``
+    unchanged.  The session calendar is the index of ``calendar_symbol``
+    (09:30 to 16:00 New York, 13:00 on ``early_closes``)."""
 
     def __init__(self, bars: Mapping[str, pd.DataFrame], *, initial_cash: float = 100_000.0,
                  calendar_symbol: str = "SPY", flags: Mapping[str, Instrument] | None = None,

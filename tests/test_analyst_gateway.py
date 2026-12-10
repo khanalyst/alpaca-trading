@@ -12,6 +12,7 @@ from datetime import date, datetime, timedelta, timezone
 
 import pytest
 
+from book.analyst import providers
 from book.analyst.audit import AuditLog
 from book.analyst.event_risk import EVENT_RISK_SCHEMA, validate_verdict
 from book.analyst.gateway import LLMGateway
@@ -76,6 +77,22 @@ def test_timeout_and_error_are_audited_and_do_not_disable_later_calls(tmp_path):
     assert [row["status"] for row in rows] == statuses
     assert "fake timeout" in rows[0]["error"] and "boom" in rows[1]["error"]
     assert rows[0]["response_text"] is None
+    assert gateway.audit.verify_chain() == (True, None)
+
+
+class RawRaises(ProviderError):
+    """A provider error whose ``raw`` payload cannot be read."""
+
+    @property
+    def raw(self):
+        raise ValueError("SDK response body could not be decoded")
+
+
+def test_an_error_whose_payload_cannot_be_read_is_still_audited(tmp_path):
+    gateway = _gateway(tmp_path, FakeProvider([RawRaises("HTTP 500 after response")]))
+    assert _risk_call(gateway).status == "error"
+    rows = gateway.audit.rows()
+    assert len(rows) == 1 and "HTTP 500 after response" in rows[0]["error"]
     assert gateway.audit.verify_chain() == (True, None)
 
 
@@ -312,6 +329,18 @@ def test_read_api_key_from_env_or_file(tmp_path):
     assert raised.value.__cause__ is None and SECRET not in str(raised.value)
     with pytest.raises(ProviderError):
         build_provider(LLM, {"ANTHROPIC_API_KEY": "must-not-be-used"})
+
+
+def test_an_unreadable_key_file_says_who_needs_read_access(tmp_path, monkeypatch):
+    secret_file = tmp_path / "key"
+    secret_file.write_text(SECRET)
+
+    def denied(self, *args, **kwargs):
+        raise PermissionError(13, "Permission denied")
+
+    monkeypatch.setattr(providers.Path, "read_text", denied)
+    with pytest.raises(ProviderError, match="permission denied for user id .*chgrp 10001"):
+        read_api_key({"BOOK_LLM_API_KEY_FILE": str(secret_file)})
 
 
 # ---- real SDK request shapes, built against a mock transport (nothing is sent) ----

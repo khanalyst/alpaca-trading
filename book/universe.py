@@ -4,6 +4,14 @@
 records, merging in the broker's tradable/shortable/easy-to-borrow flags when
 they are available.  ``entry_eligibility`` is the single gate every sleeve
 applies before it proposes an entry; it never affects exits.
+
+The price floor and the dollar-volume floor are about what the share actually
+traded at.  Live frames come from the broker and need nothing special.  Public
+research frames carry ``raw_close`` and ``split_factor`` (``book.public_data``):
+the price floor then reads ``raw_close``, and the dollar volume is
+``raw_close / split_factor * volume`` (computed in
+``book.indicators.avg_dollar_volume``), so neither later splits nor dividends
+move a stock across a floor in the backtest.
 """
 
 from __future__ import annotations
@@ -67,7 +75,11 @@ def entry_eligibility(instrument: Instrument, bars_df: pd.DataFrame, side: Side,
         return NOT_TRADABLE
     if len(bars_df) < filters.min_history_bars:
         return SHORT_HISTORY
-    if not bars_df["close"].iloc[-1] >= filters.min_price:
+    # Public research bars carry the price actually traded; adjusted closes
+    # would put a stock that split later far below the floor.  Broker frames
+    # have no such column, and their last row is the unadjusted session bar.
+    price = "raw_close" if "raw_close" in bars_df.columns else "close"
+    if not bars_df[price].iloc[-1] >= filters.min_price:
         return BELOW_MIN_PRICE
     if instrument.group is Group.STOCK:
         recent = bars_df.iloc[-DOLLAR_VOLUME_SESSIONS:]
