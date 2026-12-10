@@ -212,6 +212,18 @@ def _run_triage(packet: Mapping[str, Any], paths: AnalystPaths, llm: LLMConfig,
     return str(paths.report(session, "triage.md"))
 
 
+_NO_DECISION = "+none"
+
+
+def _decision_sha(paths: AnalystPaths, session_date: str) -> str:
+    """Hash of the session's decision packet, or "none" while there is none."""
+    try:
+        return hashlib.sha256((paths.outbox_dir / session_date / "decision.json")
+                              .read_bytes()).hexdigest()
+    except OSError:
+        return "none"
+
+
 def process_date(session_date: str, *, paths: AnalystPaths, llm: LLMConfig,
                  gateway: LLMGateway | None, notifier: Notifier, clock: Callable[[], datetime],
                  jobs: Sequence[str] = JOBS, force: bool = False) -> dict[str, str]:
@@ -240,8 +252,14 @@ def process_date(session_date: str, *, paths: AnalystPaths, llm: LLMConfig,
         except OSError:
             results[job] = "waiting"
             continue
+        if job == "digest":                     # the digest reads the decision packet too
+            sha += "+" + _decision_sha(paths, session_date)
         previous = job_status(paths, job, session_date)
-        if previous and not force and (previous[0] != "bad_packet" or previous[1] == sha):
+        # A digest built before the decision packet arrived is rebuilt once when it does.
+        late_decision = (job == "digest" and previous is not None
+                         and previous[1].endswith(_NO_DECISION) and not sha.endswith(_NO_DECISION))
+        if previous and not force and not late_decision and (
+                previous[0] != "bad_packet" or previous[1] == sha):
             results[job] = previous[0]
             continue
         try:

@@ -502,11 +502,18 @@ class Store:
     def record_equity(self, ts: datetime, session_date: date, kind: str,
                       account: AccountSnapshot, exposure: Exposure) -> None:
         """Store an equity mark.  A "close" mark is unique per session (a
-        second one replaces the first); "intraday" marks accumulate."""
+        second one replaces the first); "intraday" marks accumulate.  Exposure
+        is undefined (NaN) at non-positive equity; it is then stored as 0 with
+        a warning event, because the mark matters most at exactly that moment."""
         if kind not in ("close", "intraday"):
             raise ValueError("equity kind must be 'close' or 'intraday'")
         day = session_date.isoformat()
+        sides = [_num(exposure.long), _num(exposure.short)]
         with self.transaction():
+            if None in sides:
+                self.log_event("warning", "exposure_undefined",
+                               f"Exposure is undefined at equity {account.equity}; the {kind} "
+                               f"mark of {day} stores it as 0.", ts=ts)
             if kind == "close":
                 self._db.execute("DELETE FROM equity WHERE kind = 'close' AND session_date = ?",
                                  (day,))
@@ -514,8 +521,8 @@ class Store:
                 "INSERT INTO equity (ts, session_date, kind, equity, cash, buying_power, "
                 "last_equity, long, short) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (_iso(ts), day, kind, *(float(value) for value in (
-                    account.equity, account.cash, account.buying_power, account.last_equity,
-                    exposure.long, exposure.short))))
+                    account.equity, account.cash, account.buying_power, account.last_equity)),
+                 *(side or 0.0 for side in sides)))
 
     def equity_closes(self) -> list[dict]:
         """One row per session with a close mark, oldest first."""

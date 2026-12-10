@@ -30,17 +30,22 @@ A restart keeps the mode. The container health check reports unhealthy while the
 
 | Alert | Meaning | Action |
 |---|---|---|
-| Heartbeat stale or missing (critical, from the watchdog) | The trader process is down or stuck | `docker compose ps`, `docker compose logs trader --tail 100`, then `docker compose up -d trader`. On start the trader catches up: it runs today's close run if the window is still open and reconciles any unsettled session. |
-| Missed close run (critical) | The trader was not running at decision time | Nothing trades for that session. Open exits carry to the next session on their own. Find out why it was down. |
-| Order rejected (warning or critical) | The broker refused an order | Read the reason in `status`. A rejected market-on-close order is re-sent once as a limit order. A rejected exit is retried at the next close. |
-| Market-on-close not supported (warning) | The account refused a close order; the session uses limit orders | Set `execution.style: limit_near_close` in `config.yaml` and restart. |
-| Unreconciled position (critical) | The journal's lots and the broker's positions differ in a symbol | Entries stop for the run and that symbol is frozen. See below. |
-| Foreign order (critical) | An open order that the book did not create | The book never touches it. Cancel it yourself in the Alpaca dashboard, or let it complete. Keep this account for the book alone. |
-| Possible corporate action (warning) | A held symbol moved more than 35% since the previous close | The paper simulator does not process splits. Check the symbol; if it split, close the position in the dashboard and use `adopt`. |
-| Daily loss stop / drawdown pause (warning) | A risk limit fired | Read `status`. Decide deliberately before `resume --ack-drawdown`. |
-| History fell back to IEX (warning) | The data plan refused consolidated history | Stock liquidity filters read far too low on IEX volume, so stock entries stop. Check the data subscription. |
-| Official close missing (warning) | Fills were booked with the last known price as a stand-in | Informational; slippage figures for that session are approximate. |
-| Run failed (critical) | An unexpected error in a cycle | The loop continues. `docker compose logs trader`, then `python -m book --debug run-close` (inside the window) or `run-reconcile` to see the traceback. |
+| Heartbeat stale or missing (critical, from the watchdog) | The trader process is down or stuck | `docker compose ps`, `docker compose logs trader --tail 100`, then `docker compose up -d trader`. On start the trader catches up: it runs today's close run if the window is still open, reconciles any unsettled session, and sends one "Missed close run" alert for each recent session that had no close run. |
+| Missed close run (critical) | The trader was not running at decision time, or was killed | Nothing trades for that session. Open exits carry to the next session on their own. Find out why it was down. |
+| N order(s) rejected or unanswered (warning) | The broker refused an order, or did not answer | Read the reason in `status`. A refused order is not re-sent; a rejected exit is retried at the next close. |
+| Order rejected after acceptance (warning) | The broker accepted an order and rejected it later | As above. |
+| Market-on-close order refused (warning) | The account refused the close order type itself; the order went out again as a limit order and the rest of the session uses limit orders | Set `execution.style: limit_near_close` in `config.yaml` and restart. |
+| Positions do not reconcile (critical at the close run and after the close, warning from the monitor) | The journal's lots and the broker's positions differ in a symbol | Entries stop for the close run and that symbol is frozen: no exit, no catastrophe exit, and `flatten` skips it. The monitor says it again only when the difference changes, and once a session. See below. |
+| Exit withheld (critical) | A lot was due to exit in a frozen symbol | Clear the cause (mismatch or foreign order); the exit is judged again next session. |
+| Foreign open order (critical) | An open order that the book did not create | The book never touches it. Cancel it yourself in the Alpaca dashboard, or let it complete. Keep this account for the book alone. |
+| Catastrophe exit (critical) | A stock lot moved 15% against its entry; it was closed with a market order | No new entry in that symbol for the rest of the session. Check the news. |
+| `<SYMBOL>` moved more than 35% (warning) | Possible corporate action since the previous close | The paper simulator does not process splits. Check the symbol; if it split, close the position in the dashboard and use `adopt`. |
+| Risk mode daily_loss_stop / drawdown_pause (warning) | A risk limit fired | Read `status`. Decide deliberately before `resume --ack-drawdown`. |
+| Account cannot sell short (warning) | The account has shorting disabled | Every short entry is skipped; exits of short lots continue. Enable shorting on the account. A blocked account fails the close run before any order. |
+| Market data missing (warning, critical when no symbol has data) | Symbols had no bar today or no fresh quote at the close run | They get no entry. Check the data feed and subscription. |
+| Daily history is not from SIP (warning) | The data plan refused consolidated history | Stock liquidity filters read far too low on IEX volume, so stock entries stop. Check the data subscription; `doctor` fails on this too. |
+| No official close (warning) | 60 minutes after the close, a symbol still had no official close; its last price stood in | Informational; slippage figures for that symbol are approximate. |
+| Close run failed, Reconcile run failed, `<cycle>` cycle failed (critical) | An unexpected error in a cycle | The loop continues. `docker compose logs trader`, then `python -m book --debug run-close` (inside the window) or `run-reconcile` to see the traceback. |
 
 ## Recovering from an unreconciled position
 
@@ -68,7 +73,7 @@ Stop new entries and keep managing exits:
 docker compose exec trader python -m book pause --reason "going away"
 ```
 
-Close every position now (session hours only; pauses first):
+Close every position now (session hours only; pauses first; symbols with a working order or a position that does not reconcile are skipped and listed):
 
 ```bash
 docker compose exec trader python -m book flatten --confirm PAPER
@@ -102,7 +107,7 @@ A sleeve you disable stops opening lots; its open lots are not exited by the rul
 
 ## Backups
 
-Everything worth keeping is in two Docker volumes: `runtime-data` (journal) and `analyst-data` (audit log, reports, registry). Copy the journal while the trader is stopped or outside session hours:
+Everything worth keeping is in three Docker volumes: `runtime-data` (journal), `outbox-data` (decision and close packets) and `analyst-data` (audit log, reports, registry). Copy the journal while the trader is stopped or outside session hours:
 
 ```bash
 docker run --rm -v paper-book_runtime-data:/data -v "$PWD":/backup busybox tar czf /backup/runtime-backup.tgz -C /data .
@@ -127,7 +132,7 @@ Enable it with `llm.enabled: true` and the `analyst` profile. It runs each job o
 
 | Command (`docker compose exec analyst python -m book.analyst ...`) | Purpose |
 |---|---|
-| `run --date 2026-12-10 [--job digest\|review\|triage\|event-risk] [--force]` | Run or re-run a session's jobs |
+| `run --date 2026-12-10 [--job digest\|review\|triage\|event-risk] [--force]` | Run or re-run a session's jobs. A digest built before the decision packet arrived is rebuilt once when it does |
 | `budget` | Today's token and cost use against the limits in `config.yaml` |
 | `verify-audit` | Check the hash chains of the audit log and the registry |
 | `event-risk-study` | Compare trades the model would have vetoed with the rest |
@@ -145,5 +150,6 @@ Research workflow: `hypotheses propose` asks the model for ideas outside daily p
 |---|---|
 | `/app/runtime/journal.sqlite3` | Runs, decisions, orders, lots, equity, events, state |
 | `/app/runtime/heartbeat.json` | Last heartbeat |
+| `/app/runtime/trader.lock` | Lock held while a cycle or a trading command works on the journal |
 | `/app/runtime/outbox/<date>/decision.json`, `close.json` | The packets the analyst reads |
 | `/app/analyst/` (analyst container) | `audit.sqlite3`, `analyst.sqlite3`, `hypotheses.sqlite3`, `reports/<date>/` |

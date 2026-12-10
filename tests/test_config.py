@@ -8,7 +8,8 @@ from pathlib import Path
 import pytest
 import yaml
 
-from book.config import (Config, ConfigError, SLEEVE_KINDS, from_mapping, load_config)
+from book.config import (Config, ConfigError, SLEEVE_KINDS, from_mapping, load_config,
+                         runtime_dir)
 from book.models import Group, Side, SleeveStatus
 from book.sleeves import build_sleeves
 
@@ -319,3 +320,44 @@ def test_missing_or_unparseable_config_file_is_a_config_error(tmp_path):
     with pytest.raises(ConfigError) as error:
         load_config(broken)
     assert "cannot parse" in str(error.value)
+
+
+@pytest.mark.parametrize("section, key, value", [
+    ("universe.filters", "min_price", -5.0), ("universe.filters", "min_price", float("nan")),
+    ("universe.filters", "min_history_bars", -1),
+    ("universe.filters", "min_dollar_volume_20d", -1.0),
+    ("portfolio", "min_order_notional", -100.0), ("costs", "stock", -50.0),
+    ("data", "delayed_minutes", -30), ("data", "delayed_minutes", 5),
+    ("data", "max_quote_age_seconds", -1), ("execution", "max_spread_bps", -1.0),
+    ("execution", "limit_offset_bps", -20.0), ("execution", "max_orders_per_run", 0),
+    ("execution", "reconcile_minutes_after_close", -5),
+    ("schedule", "heartbeat_stale_seconds", 0), ("schedule", "monitor_interval_seconds", 0),
+    ("evaluation", "horizons_months", [6, "twelve"]), ("evaluation", "alpha_spend", [-0.5, 0.04]),
+    ("llm", "daily_cost_budget_usd", -1.0), ("llm", "daily_token_budget", 0),
+])
+def test_numeric_settings_out_of_range_are_refused(section, key, value):
+    raw = minimal()
+    node = raw
+    for part in section.split("."):
+        node = node.setdefault(part, {})
+    node[key] = value
+    with pytest.raises(ConfigError) as error:
+        from_mapping(raw)
+    assert key in str(error.value)
+
+
+def test_a_disabled_sleeve_with_a_bad_parameter_is_refused_at_load():
+    sleeve = {"name": "later", "kind": "dip_buy", "side": "long", "groups": ["index_etf"],
+              "status": "disabled", "params": {"rsi_period": 2, "rsi_below": 10, "trend_sma": 200,
+                                               "exit_sma": 5, "max_hold_days": 10, "bogus": 1}}
+    with pytest.raises(ConfigError, match="unknown param"):
+        from_mapping(minimal(sleeves=[sleeve]))
+
+
+def test_the_runtime_directory_is_relative_to_the_config_file(tmp_path, monkeypatch):
+    (tmp_path / "deploy").mkdir()
+    path = write(tmp_path / "deploy", minimal(paths={"runtime_dir": "state"}))
+    config = load_config(path)
+    monkeypatch.chdir(tmp_path)
+    assert runtime_dir(config, {}, path) == tmp_path / "deploy" / "state"
+    assert runtime_dir(config, {"BOOK_RUNTIME_DIR": "/srv/book"}, path) == Path("/srv/book")

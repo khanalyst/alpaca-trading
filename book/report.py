@@ -99,7 +99,13 @@ def fidelity(store: Store, config: Config,
             continue
 
     orders = [row for row in store.orders(since=start) if row["session_date"] in days]
-    sent = [row for row in orders if row["broker_order_id"] or row["status"] == "rejected"]
+    # A cls order refused and replaced by its -r1 limit order is a fallback,
+    # counted on its own line, not a rejection.
+    ids = {row["client_order_id"] for row in orders}
+    fallbacks = [row for row in orders if row["time_in_force"] == "cls"
+                 and f"{row['client_order_id']}-r1" in ids]
+    sent = [row for row in orders if (row["broker_order_id"] or row["status"] == "rejected")
+            and row not in fallbacks]
     by_type: dict[str, dict[str, int]] = {}
     for row in sent:
         tally = by_type.setdefault(f"{row['type']}/{row['time_in_force']}", {
@@ -155,6 +161,7 @@ def fidelity(store: Store, config: Config,
         "close_runs_completed": schedule["close_runs_completed"],
         "reconciles_completed": reconciled, "missed_sessions": schedule["missed_sessions"],
         "orders_by_type": by_type, "orders_sent": len(sent), "reject_rate": reject_rate,
+        "moc_fallbacks": len(fallbacks),
         "slippage": slippage_stats, "cost_vs_assumption": cost_rows,
         "sessions_with_unreconciled_positions": breaks, "unsettled_orders": unsettled,
         "alerts": alerts, "criteria": criteria, "passed": all(criteria.values())}
@@ -170,6 +177,7 @@ def fidelity(store: Store, config: Config,
         "## Orders by type",
         _table(["type", "sent", "filled", "partly filled", "unfilled", "rejected"],
                [[kind, *tally.values()] for kind, tally in sorted(by_type.items())]),
+        f"Market-on-close orders refused and replaced by a limit order: {len(fallbacks)}.",
         "## Slippage in basis points (positive is worse)",
         _table(["group", "against", "n", "mean", "median", "95th percentile"],
                [[group, key.removeprefix("slippage_bps_vs_"), *found.values()]
@@ -218,9 +226,29 @@ def _trade_stats(rows: pd.DataFrame) -> dict[str, Any]:
             "t_pnl": t, "mean_excess_bps": excess, "t_excess": excess_t, "weeks": clusters}
 
 
+def journal_sessions(store: Store, until: date | None = None) -> list[str]:
+    """Sessions the journal knows of: those with a close run, a close mark or
+    a benchmark close.  Without the broker calendar this is the best record of
+    which sessions there were."""
+    known = ({row["session_date"] for row in store.list_runs("close")}
+             | {row["session_date"] for row in store.equity_closes()}
+             | set(store.get_state(BENCHMARK_CLOSES_KEY) or {}))
+    return sorted(day for day in known if until is None or day <= until.isoformat())
+
+
+def _sessions_without_mark(store: Store, until: date | None = None) -> list[str]:
+    """Known sessions between the first and the last close mark that have no
+    close mark (a catch-up reconcile cannot record one)."""
+    marked = {row["session_date"] for row in store.equity_closes()}
+    known = [day for day in journal_sessions(store, until) if marked and day >= min(marked)]
+    last = max((day for day in marked if day in known), default="")
+    return [day for day in known if day not in marked and day < last]
+
+
 def _returns(store: Store, until: date | None = None) -> pd.DataFrame:
-    """Close-to-close returns of the book and of the benchmark over the
-    sessions that have both an equity mark and a benchmark close."""
+    """Close-to-close returns of the book and of the benchmark between
+    consecutive sessions that both have an equity mark.  A return across a
+    session without a mark is left out rather than counted as one day."""
     equity = pd.Series({row["session_date"]: row["equity"] for row in store.equity_closes()},
                        dtype=float)
     benchmark = pd.Series(store.get_state(BENCHMARK_CLOSES_KEY) or {}, dtype=float)
@@ -228,8 +256,13 @@ def _returns(store: Store, until: date | None = None) -> pd.DataFrame:
     if until is not None:
         frame = frame[frame.index <= until.isoformat()]
     frame = frame.dropna(subset=["book"])
-    return pd.DataFrame({"book": frame["book"].pct_change(),
-                         "benchmark": frame["benchmark"].pct_change()}).iloc[1:]
+    position = {day: number for number, day in enumerate(journal_sessions(store, until))}
+    days = list(frame.index)
+    consecutive = [False][:len(days)] + [position[after] - position[before] == 1
+                                         for before, after in zip(days, days[1:])]
+    returns = pd.DataFrame({"book": frame["book"].pct_change(),
+                            "benchmark": frame["benchmark"].pct_change()})
+    return returns[consecutive]
 
 
 def _regression(returns: pd.DataFrame) -> dict[str, Any] | None:
@@ -264,6 +297,8 @@ def performance(store: Store, config: Config) -> dict[str, Any]:
             max_drawdown=float((series / series.cummax() - 1.0).min()))
     regression = _regression(returns)
     benchmark = config.evaluation.benchmark
+    gaps = _sessions_without_mark(store)
+    curve["sessions_without_mark"] = len(gaps)
 
     def percent(key: str) -> float | None:
         return None if curve.get(key) is None else float(curve[key]) * 100.0
@@ -279,7 +314,9 @@ def performance(store: Store, config: Config) -> dict[str, Any]:
         "## Equity curve (daily closes)",
         _table(["sessions", "total return %", "annual vol %", "Sharpe", "max drawdown %"],
                [[curve["sessions"], percent("total_return"), percent("annual_vol"),
-                 curve.get("sharpe"), percent("max_drawdown")]])]
+                 curve.get("sharpe"), percent("max_drawdown")]]),
+        f"Sessions without a close mark: {len(gaps)}"
+        + (f" ({', '.join(gaps)}); daily returns across them are left out." if gaps else ".")]
     if regression is None:
         parts.append(f"Beta and alpha against {benchmark} need at least {MIN_SESSIONS_FOR_ALPHA} "
                      f"sessions with a benchmark close; {len(returns.dropna())} so far.")
@@ -307,6 +344,7 @@ def _verdict(store: Store, config: Config, months: int, spend: float, due: date,
     verdict: dict[str, Any] = {"horizon_months": months, "due": due.isoformat(),
                                "computed_on": today.isoformat(), "alpha_spend": spend}
     paired = _returns(store, until=due).dropna()
+    verdict["sessions_without_mark"] = len(_sessions_without_mark(store, until=due))
     if len(paired) >= 3:
         fit = newey_west_alpha(paired["book"], paired["benchmark"], lag=5)
         t = fit["t_alpha"]
@@ -330,12 +368,19 @@ def _verdict(store: Store, config: Config, months: int, spend: float, due: date,
     return to_jsonable(verdict)                  # NaN becomes null: the verdict is stored as JSON
 
 
+def _reconciled_through(store: Store, due: date) -> bool:
+    """True once a session on or after ``due`` has a completed reconcile, so
+    that every equity and benchmark close up to ``due`` is in the journal."""
+    return any(row["status"] == "completed" for row in store.list_runs("reconcile", since=due))
+
+
 def evaluate(store: Store, config: Config, today: date) -> dict[str, Any]:
     """The pre-registered test of the book against its benchmark.
 
     The clock starts at the first completed close run.  Each horizon is
-    computed once, on or after its due date, on the data up to that date; the
-    verdict is stored in the journal and later calls print it unchanged.
+    computed once, on or after its due date and once a session on or after
+    that date is reconciled, on the data up to the due date; the verdict is
+    stored in the journal and later calls print it unchanged.
     """
     ev = config.evaluation
     rule = ("Pre-registered rule: at each horizon the book passes only if annualised alpha "
@@ -360,6 +405,12 @@ def evaluate(store: Store, config: Config, today: date) -> dict[str, Any]:
                              "status": "not_due"})
             lines.append(f"- {months} months: not due. Refusing to compute before {due}.")
             continue
+        if str(months) not in stored and not _reconciled_through(store, due):
+            horizons.append({"horizon_months": months, "due": due.isoformat(),
+                             "status": "waiting"})
+            lines.append(f"- {months} months: due {due}, waiting for the reconcile of the first "
+                         f"session on or after {due}, so that the data up to {due} is complete.")
+            continue
         if str(months) not in stored:
             stored[str(months)] = _verdict(store, config, months, spend, due, today)
             store.set_state(VERDICTS_KEY, stored)
@@ -371,7 +422,8 @@ def evaluate(store: Store, config: Config, today: date) -> dict[str, Any]:
             f"{_fmt(None if verdict['alpha_annual'] is None else verdict['alpha_annual'] * 100, 2)}"
             f"% a year, t {_fmt(verdict['t_alpha'], 2)}, one-sided p {_fmt(verdict['p_value'], 4)} "
             f"against {verdict['alpha_spend']:g}, beta {_fmt(verdict['beta'], 2)}, "
-            f"{verdict['sessions']} sessions. Secondary: {verdict['trades']} trades, mean excess "
+            f"{verdict['sessions']} sessions ({verdict.get('sessions_without_mark', 0)} without "
+            f"a close mark). Secondary: {verdict['trades']} trades, mean excess "
             f"{_fmt(verdict['excess_mean_bps'])} bps, cluster t "
             f"{_fmt(verdict['excess_cluster_t'], 2)}, sign-flip p "
             f"{_fmt(verdict['sign_flip_p'], 4)}.")

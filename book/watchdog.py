@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Callable, Sequence
 
 from .alerts import build_notifier
-from .config import load_config
+from .config import load_config, runtime_dir
 from .interfaces import Notifier
 from .models import UTC
 from .store import read_heartbeat
@@ -117,8 +117,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     logging.basicConfig(level=logging.INFO, stream=sys.stderr,
                         format="%(asctime)s %(levelname)s %(name)s %(message)s")
     config = load_config(args.config)
-    runtime = os.environ.get("BOOK_RUNTIME_DIR") or config.paths.runtime()
-    heartbeat = Path(runtime) / "heartbeat.json"
+    heartbeat = runtime_dir(config, os.environ, args.config) / "heartbeat.json"
     stale = config.schedule.heartbeat_stale_seconds
     if args.once:
         healthy, reason = check_heartbeat(heartbeat, datetime.now(UTC), stale)

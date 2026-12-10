@@ -576,3 +576,18 @@ def test_cli_hypotheses_flow(tmp_path, capsys):
     assert _cli(tmp_path, capsys, "hypotheses", "propose")[0] == 2   # disabled in the repository config
     code, out = _cli(tmp_path, capsys, "verify-audit")
     assert code == 0 and "hypothesis registry: OK; 3 row(s)" in out
+
+
+def test_a_decision_packet_arriving_after_the_digest_rebuilds_it_once(tmp_path):
+    paths, notifier = _paths(tmp_path), FakeNotifier()
+    _write(paths, decision=False)
+    llm = LLMConfig()
+    assert _process(paths, None, notifier, llm=llm)["digest"] == "done"
+    first = paths.report(SESSION, "digest.md").read_text()
+    assert "no decision packet was found" in first
+    _write(paths, close=False)
+    assert _process(paths, None, notifier, llm=llm)["digest"] == "done"
+    second = paths.report(SESSION, "digest.md").read_text()
+    assert "no decision packet was found" not in second
+    _process(paths, None, notifier, llm=llm)                 # nothing new: no third digest
+    assert [title for _, title, _, _ in notifier.sent].count(f"Book digest {SESSION}") == 2

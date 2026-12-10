@@ -11,6 +11,7 @@ from __future__ import annotations
 import csv
 import hashlib
 import json
+import math
 from dataclasses import dataclass, field, fields, is_dataclass
 from pathlib import Path
 from typing import Any, Mapping
@@ -383,9 +384,71 @@ def _fraction(value: float | None, where: str, *, upper: float = 1.0,
         raise ConfigError(f"{where} must be a number in (0, {upper}]")
 
 
+def _number(value: Any, where: str, low: float, *, above: bool = False,
+            whole: bool = False) -> None:
+    """A finite number at or above ``low`` (strictly above with ``above``),
+    and a whole number with ``whole``."""
+    ok = (not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(value)
+          and (value > low if above else value >= low)
+          and (not whole or float(value).is_integer()))
+    if not ok:
+        raise ConfigError(f"{where} must be a {'whole ' if whole else ''}number "
+                          f"{'above' if above else 'of at least'} {low:g}")
+
+
+def _ranges(config: Config) -> None:
+    """Every numeric setting that is not checked elsewhere, so that a negative,
+    zero, NaN or non-numeric value cannot load."""
+    filters = config.universe.filters
+    _number(filters.min_price, "universe.filters.min_price", 0, above=True)
+    _number(filters.min_history_bars, "universe.filters.min_history_bars", 1, whole=True)
+    _number(filters.min_dollar_volume_20d, "universe.filters.min_dollar_volume_20d", 0)
+    _number(config.portfolio.min_order_notional, "portfolio.min_order_notional", 0)
+    for item in fields(config.costs):
+        _number(getattr(config.costs, item.name), f"costs.{item.name}", 0)
+    data = config.data
+    _number(data.delayed_minutes, "data.delayed_minutes", 15 if data.history_feed == "sip" else 0,
+            whole=True)
+    _number(data.max_quote_age_seconds, "data.max_quote_age_seconds", 0, above=True)
+    ex = config.execution
+    _number(ex.max_spread_bps, "execution.max_spread_bps", 0, above=True)
+    _number(ex.limit_offset_bps, "execution.limit_offset_bps", 0)
+    _number(ex.max_orders_per_run, "execution.max_orders_per_run", 1, whole=True)
+    _number(ex.reconcile_minutes_after_close, "execution.reconcile_minutes_after_close", 0,
+            whole=True)
+    schedule = config.schedule
+    _number(schedule.monitor_interval_seconds, "schedule.monitor_interval_seconds", 0, above=True)
+    _number(schedule.heartbeat_stale_seconds, "schedule.heartbeat_stale_seconds",
+            schedule.monitor_interval_seconds, above=True)
+    ev = config.evaluation
+    for months in ev.horizons_months:
+        _number(months, "evaluation.horizons_months", 1, whole=True)
+    for spend in ev.alpha_spend:
+        _number(spend, "evaluation.alpha_spend", 0, above=True)
+    _number(ev.fidelity_review_sessions, "evaluation.fidelity_review_sessions", 1, whole=True)
+    llm = config.llm
+    for name in ("max_output_tokens", "daily_token_budget"):
+        _number(getattr(llm, name), f"llm.{name}", 1, whole=True)
+    for name in ("timeout_seconds", "daily_cost_budget_usd"):
+        _number(getattr(llm, name), f"llm.{name}", 0, above=True)
+    for name in ("input_usd_per_mtok", "output_usd_per_mtok"):
+        _number(getattr(llm, name), f"llm.{name}", 0)
+    _number(llm.news_items_per_symbol, "llm.news_items_per_symbol", 0, whole=True)
+
+
+def _sleeve_params(config: Config) -> None:
+    """Build every configured sleeve, disabled ones included, so that a bad
+    parameter fails at load time and not on the day someone enables it."""
+    from .sleeves import SLEEVE_CLASSES     # imported here: the sleeves import this module
+    for item in config.sleeves:
+        SLEEVE_CLASSES[item.kind](item, config.universe.filters,
+                                  require_easy_to_borrow=config.risk.require_easy_to_borrow)
+
+
 def validate(config: Config) -> Config:
     if config.mode != "paper":
         raise ConfigError("mode must be 'paper'; this build has no live-trading path")
+    _ranges(config)
     names = [item.name for item in config.sleeves]
     if len(set(names)) != len(names):
         raise ConfigError("sleeve names must be unique")
@@ -425,6 +488,7 @@ def validate(config: Config) -> Config:
         raise ConfigError("evaluation.benchmark must be part of the universe")
     if config.llm.provider not in ("anthropic", "openai"):
         raise ConfigError("llm.provider must be 'anthropic' or 'openai'")
+    _sleeve_params(config)
     return config
 
 
@@ -452,6 +516,15 @@ def from_mapping(raw: Mapping[str, Any], *, base: Path | None = None) -> Config:
         paths=_build(PathsConfig, data.get("paths"), "paths"),
     )
     return validate(config)
+
+
+def runtime_dir(config: Config, env: Mapping[str, str], config_path: str | Path) -> Path:
+    """The trader's runtime directory, resolved the same way by every process:
+    ``BOOK_RUNTIME_DIR`` when set, else ``paths.runtime_dir`` relative to the
+    directory of the config file (not the working directory)."""
+    if env.get("BOOK_RUNTIME_DIR"):
+        return Path(env["BOOK_RUNTIME_DIR"])
+    return config.paths.runtime(Path(config_path).resolve().parent)
 
 
 def load_config(path: str | Path = "config.yaml") -> Config:

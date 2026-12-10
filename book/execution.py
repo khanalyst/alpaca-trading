@@ -18,6 +18,7 @@ Three rules shape everything here.
 from __future__ import annotations
 
 import math
+import re
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from typing import Collection, Mapping, Sequence
@@ -35,6 +36,9 @@ INTRADAY_KINDS = (CAT_KIND, FLAT_KIND)       # market day orders, settled as soo
 MOC_UNSUPPORTED_KEY = "moc_unsupported"
 SMOKE_ORDERS_KEY = "smoke_orders"             # client ids of `paper-smoke` orders not yet flat
 _MAX_RETRY = 3                                # intraday exits: at most this many re-sends a session
+# Words by which a refusal names the order type or time in force rather than the
+# order itself (buying power, shortability, a wash trade and so on).
+_CLS_REFUSAL = re.compile(r"\bcls\b|time.in.force|market.on.close|\bmoc\b|auction", re.IGNORECASE)
 
 
 class ExecutionError(RuntimeError):
@@ -61,6 +65,12 @@ def in_cls_window(now: datetime, session: SessionDay, config: ExecutionConfig) -
     ones for the next day's close, so nothing outside this window is safe."""
     cutoff = session.close - timedelta(minutes=config.moc_cutoff_minutes_before_close)
     return session.open <= now < cutoff
+
+
+def refuses_cls(reason: str) -> bool:
+    """True when a rejection is about the cls time in force itself, the only
+    refusal that a limit day order for the same shares can get round."""
+    return bool(_CLS_REFUSAL.search(reason or ""))
 
 
 def moc_unsupported(store: Store, session_date: date) -> bool:
@@ -135,7 +145,9 @@ class _Desk:
         self.now, self.quotes, self.config, self.notifier = now, quotes, config, notifier
         self.day = session.session_date
         self.rows = {row["client_order_id"]: row for row in store.orders(self.day)}
-        self.count = sum(1 for key in self.rows if order_kind(key) == CLOSE_KIND)
+        # max_orders_per_run counts symbols: a cls order and its -r1 replacement are one.
+        self.symbols = {row["symbol"] for key, row in self.rows.items()
+                        if order_kind(key) == CLOSE_KIND}
         self.order_ids: dict[str, str] = {}
         self.accepted: list[str] = []
         self.rejected: list[tuple[str, str]] = []
@@ -143,9 +155,20 @@ class _Desk:
         self.not_sent: list[str] = []
         self.moc_fallback = False
 
+    def cls_window_open(self) -> bool:
+        """Judged on the broker's clock at the moment of asking, not at the
+        start of the run: a slow run must not send cls after the cutoff.  An
+        unreadable clock counts as closed."""
+        if not in_cls_window(self.now, self.session, self.config):
+            return False
+        try:
+            return in_cls_window(self.broker.clock().now, self.session, self.config)
+        except BrokerError:
+            return False
+
     def use_cls(self) -> bool:
-        return (self.config.style == "moc" and in_cls_window(self.now, self.session, self.config)
-                and not moc_unsupported(self.store, self.day))
+        return (self.config.style == "moc" and not moc_unsupported(self.store, self.day)
+                and self.cls_window_open())
 
     def build(self, intent: OrderIntent, order_id: str, cls: bool) -> OrderRequest:
         if cls:
@@ -157,7 +180,7 @@ class _Desk:
     def journal(self, intent: OrderIntent, request: OrderRequest) -> None:
         self.store.record_order_intent(self.run_id, self.day, request, ref_price=intent.ref_price,
                                        quote=self.quotes.get(intent.symbol), parts=intent.parts)
-        self.count += 1
+        self.symbols.add(intent.symbol)
 
     def place(self, intent: OrderIntent) -> None:
         """Send the order of one symbol, or pick up where an earlier attempt
@@ -166,7 +189,7 @@ class _Desk:
         row = self.rows.get(client_order_id(self.day, CLOSE_KIND, intent.symbol, intent.side, 1),
                             self.rows.get(base))
         if row is None:
-            if self.count >= self.config.max_orders_per_run:
+            if len(self.symbols) >= self.config.max_orders_per_run:
                 self.not_sent.append(intent.symbol)
                 return
             request = self.build(intent, base, self.use_cls())
@@ -192,9 +215,13 @@ class _Desk:
         try:
             order = self.broker.submit(request)
         except BrokerRejected as exc:
-            if request.time_in_force == "cls":
-                flag_moc_unsupported(self.store, self.day, exc.reason, self.notifier)
-                self.note(request.client_order_id, "rejected", exc.reason)
+            # Only a refusal of cls itself, or one met after the cutoff, is worth
+            # a limit order for the same shares; any other refusal would only be
+            # repeated.  The retired cls order is a fallback, not a rejection.
+            open_window = self.cls_window_open() if request.time_in_force == "cls" else True
+            if request.time_in_force == "cls" and (refuses_cls(exc.reason) or not open_window):
+                if open_window:
+                    flag_moc_unsupported(self.store, self.day, exc.reason, self.notifier)
                 self.send(intent, self.fall_back(intent, request, "rejected", exc.reason))
                 return
             self.store.mark_order(request.client_order_id, "rejected", reject_reason=exc.reason)
@@ -273,6 +300,7 @@ def submit_exits(lots: Sequence[Lot], *, kind: str, reason: str, broker: Broker,
         raise ExecutionError("orders are only sent while the session is open")
     day = session.session_date
     journalled = {row["client_order_id"] for row in store.orders(day)}
+    held = {symbol: item.qty for symbol, item in broker.positions().items()}
     by_symbol: dict[str, list[Lot]] = {}
     for lot in lots:
         by_symbol.setdefault(lot.symbol, []).append(lot)
@@ -283,6 +311,13 @@ def submit_exits(lots: Sequence[Lot], *, kind: str, reason: str, broker: Broker,
         order_id = next((item for item in ids if item not in journalled), None)
         if order_id is None:
             out.append((ids[-1], "not_sent", "retry limit reached for this session"))
+            continue
+        # Never sell or buy more than the broker holds on the lots' side: an exit
+        # must not open a position the other way.
+        signed, have = sum(lot.signed_qty for lot in group), held.get(symbol, 0)
+        if have * signed <= 0 or abs(have) < abs(signed):
+            out.append((order_id, "not_sent", f"the broker holds {have:+d} {symbol}, less than "
+                        f"the {signed:+d} of the journal lots"))
             continue
         ref = float(prices.get(symbol) or group[0].entry_price)
         parts = tuple(Decision(lot.sleeve, symbol, Action.EXIT, lot.side, lot.qty, ref, reason,

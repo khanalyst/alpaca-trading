@@ -20,6 +20,7 @@ may be rewritten, and the indicators are then recomputed.
 
 from __future__ import annotations
 
+import math
 import weakref
 from typing import Any, Callable, Hashable, Mapping, Sequence
 
@@ -144,9 +145,19 @@ class BaseSleeve:
 
     # ---- parameter helpers -------------------------------------------------
 
+    def _finite(self, key: str) -> float:
+        """A parameter as a finite number; anything else is a ConfigError."""
+        try:
+            value = float(self.config.params[key])
+        except (TypeError, ValueError):
+            value = math.nan
+        if not math.isfinite(value):
+            raise ConfigError(f"sleeve {self.name}: {key} must be a finite number")
+        return value
+
     def _whole(self, key: str, *, minimum: int = 1) -> int:
         """A parameter that must be a whole number of at least ``minimum``."""
-        value = float(self.config.params[key])
+        value = self._finite(key)
         if value != int(value) or value < minimum:
             raise ConfigError(f"sleeve {self.name}: {key} must be a whole number "
                               f"of at least {minimum}")
@@ -154,7 +165,7 @@ class BaseSleeve:
 
     def _between(self, key: str, low: float, high: float) -> float:
         """A threshold that must lie strictly between ``low`` and ``high``."""
-        value = float(self.config.params[key])
+        value = self._finite(key)
         if not low < value < high:
             raise ConfigError(f"sleeve {self.name}: {key} must be between {low:g} and {high:g}")
         return value

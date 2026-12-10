@@ -462,3 +462,11 @@ def test_numpy_values_from_the_trading_logic_are_journalled(store, tmp_path):
         "equity": 1.5}
     atomic_write_json(tmp_path / "packet.json", {"qty": np.int64(7), "price": np.float64(1.25)})
     assert json.loads((tmp_path / "packet.json").read_text()) == {"qty": 7, "price": 1.25}
+
+
+def test_an_undefined_exposure_is_stored_as_zero_with_an_event(store):
+    wiped = AccountSnapshot(equity=0.0, cash=0.0, buying_power=0.0, last_equity=100_000.0)
+    store.record_equity(T0, DAY, "close", wiped, Exposure(long=float("nan"), short=float("nan")))
+    (mark,) = store.equity_closes()
+    assert (mark["equity"], mark["long"], mark["short"]) == (0.0, 0.0, 0.0)
+    assert [row["kind"] for row in store.events()] == ["exposure_undefined"]

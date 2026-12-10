@@ -40,11 +40,15 @@ def _stamp(value: datetime) -> str:
     return value.astimezone(UTC).isoformat()
 
 
-def _account(account: AccountSnapshot) -> dict[str, float]:
+def _account(account: AccountSnapshot | None) -> dict[str, float | None]:
+    if account is None:
+        return {"equity": None, "cash": None, "last_equity": None}
     return {"equity": account.equity, "cash": account.cash, "last_equity": account.last_equity}
 
 
-def _exposure(exposure: Exposure) -> dict[str, float]:
+def _exposure(exposure: Exposure | None) -> dict[str, float | None]:
+    if exposure is None:
+        return {"long": None, "short": None}
     return {"long": exposure.long, "short": exposure.short}
 
 
@@ -184,12 +188,14 @@ def _events_since_last_packet(store: Store, session_date: date) -> list[dict[str
 
 
 def write_close_packet(store: Store, *, session_date: date, generated_at: datetime, run_id: str,
-                       risk_mode: RiskMode, account: AccountSnapshot, exposure: Exposure,
-                       prices: Mapping[str, float], mismatches: Sequence[Mismatch],
-                       sessions: Sequence[date]) -> Path:
+                       risk_mode: RiskMode, account: AccountSnapshot | None,
+                       exposure: Exposure | None, prices: Mapping[str, float],
+                       mismatches: Sequence[Mismatch], sessions: Sequence[date]) -> Path:
     """Write ``close.json`` for the reconcile run and return its path.
     ``prices`` are the closes used to mark the open lots; ``sessions`` is the
-    broker calendar since the first close run."""
+    broker calendar since the first close run.  ``account`` and ``exposure``
+    are None when the session's close is no longer known (a catch-up run with
+    no close mark); their figures are then null."""
     orders = []
     for row in store.orders(session_date):
         costs = order_costs(row)

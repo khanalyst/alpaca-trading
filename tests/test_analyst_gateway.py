@@ -458,3 +458,25 @@ def test_anthropic_cache_tokens_count_as_input(tmp_path):
     assert _risk_call(gateway).ok
     row = gateway.audit.rows()[0]
     assert (row["input_tokens"], row["output_tokens"]) == (137, 9)
+
+
+class _Unprintable(Exception):
+    def __str__(self) -> str:
+        raise RuntimeError("str failed")
+
+
+@pytest.mark.parametrize("result", [
+    ProviderResult(text="notes", model="m", input_tokens=2**63, output_tokens=5),
+    ProviderResult(text="notes", model="m", input_tokens=5, output_tokens=10**400),
+    ProviderResult(text="notes", model="m\ud83d", input_tokens=5, output_tokens=5),
+    _Unprintable(),
+])
+def test_odd_usage_counts_and_strings_still_leave_one_audit_row(tmp_path, result):
+    provider = FakeProvider([result])
+    gateway = _gateway(tmp_path, provider)
+    outcome = gateway.call(job="digest", template=DIGEST_NOTES,
+                           payload={"session_date": SESSION, "report": "r"}, links={})
+    [row] = gateway.audit.rows()
+    assert outcome.seq == 1 and row["status"] == outcome.status
+    assert 0 < row["input_tokens"] <= 2**62 and 0 <= row["output_tokens"] <= 2**62
+    assert gateway.audit.verify_chain() == (True, None)

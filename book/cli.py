@@ -29,7 +29,7 @@ from .alerts import NullNotifier, build_notifier
 from .alpaca import (BrokerError, BrokerRejected, CredentialsError, PaperLockError, connect,
                      load_credentials)
 from .backtest import run_backtest, summarise
-from .config import Config, ConfigError, load_config
+from .config import Config, ConfigError, load_config, runtime_dir
 from .interfaces import Broker, MarketData, Notifier
 from .models import NEW_YORK, UTC, BrokerOrder, OrderRequest, RiskMode, Side, to_jsonable
 from .public_data import load_daily
@@ -45,6 +45,7 @@ ADOPT_REASON = "operator_adopt"
 FLATTEN_REASON = "operator_flatten"
 _NEEDS_CONFIRM = ("paper-smoke", "flatten")
 _JOURNAL_ONLY = ("pause", "kill", "unkill", "alert-test")
+_TRADES_BY_HAND = ("paper-smoke", "flatten", "adopt")    # run under the journal's lock
 _POLL_SECONDS = 2.0
 
 
@@ -78,16 +79,13 @@ class Context:
         return self.now().astimezone(NEW_YORK).date()
 
 
-def runtime_dir(config: Config, env: Mapping[str, str]) -> Path:
-    return Path(env.get("BOOK_RUNTIME_DIR") or config.paths.runtime())
-
-
 def build_context(config: Config, env: Mapping[str, str] = os.environ, *,
-                  offline: bool = False) -> Context:
+                  offline: bool = False, config_path: str | Path = "config.yaml") -> Context:
     """Build the collaborators.  The broker comes first, so that a missing
     credential leaves no file behind; ``offline`` skips it altogether."""
     broker, data = (None, None) if offline else connect(config, env)
-    return Context(config, Store(runtime_dir(config, env)), build_notifier(env), broker, data)
+    return Context(config, Store(runtime_dir(config, env, config_path)), build_notifier(env),
+                   broker, data)
 
 
 def _session_now(ctx: Context):
@@ -146,7 +144,7 @@ def doctor(args: argparse.Namespace, env: Mapping[str, str], build: Callable[...
         return "present (values are never shown)"
 
     def connection() -> str:
-        box["ctx"] = ctx = build(box["config"], env)
+        box["ctx"] = ctx = build(box["config"], env, config_path=_config_path(args, env))
         if not ctx.broker.is_paper():
             raise PaperLockError("the trading client does not point at the paper API")
         return "trading client points at the paper API"
@@ -186,6 +184,11 @@ def doctor(args: argparse.Namespace, env: Mapping[str, str], build: Callable[...
         if frame is None or not len(frame):
             raise Failure(f"no daily bar for {symbol} on the "
                           f"{box['config'].data.history_feed} feed")
+        used = getattr(ctx.data, "last_history_feed", box["config"].data.history_feed)
+        if used != box["config"].data.history_feed:
+            raise Failure(f"daily history came from the {used} feed, not "
+                          f"{box['config'].data.history_feed}; its volumes are a fraction of the "
+                          "tape, so the dollar-volume filter would refuse most stocks")
         return (f"{symbol} closed at {float(frame['close'].iloc[-1]):.2f} on "
                 f"{frame.index[-1].date()}")
 
@@ -359,8 +362,13 @@ def flatten(args: argparse.Namespace, ctx: Context) -> int:
         _announce(ctx, risk.pause(store, "operator flatten"))
     working = {order.symbol for order in ctx.broker.open_orders()}
     lots = store.open_lots()
+    # A lot whose symbol does not reconcile is left alone: selling it could open a short.
+    breaks = [item for item in execution.reconcile_positions(
+        store, ctx.broker, include_unsettled=True, since=day)
+        if item.symbol in {lot.symbol for lot in lots}]
     busy = sorted({lot.symbol for lot in lots} & working)
-    lots = [lot for lot in lots if lot.symbol not in working]
+    lots = [lot for lot in lots
+            if lot.symbol not in working | {item.symbol for item in breaks}]
     symbols = sorted({lot.symbol for lot in lots} | {ctx.config.evaluation.benchmark})
     prices = {symbol: bar.last
               for symbol, bar in ctx.data.session_bars(symbols, session, now).items()}
@@ -384,9 +392,13 @@ def flatten(args: argparse.Namespace, ctx: Context) -> int:
         print(f"Skipped {', '.join(busy)}: an order is already working there. Orders sent for "
               "the close cannot be cancelled and will fill at the close; run flatten again "
               "in the next session if a position is left.")
+    for item in breaks:
+        print(f"Skipped {item.symbol}: the journal holds {item.journal_qty:+d} and the broker "
+              f"{item.broker_qty:+d}. Check the account, then use `adopt --symbol {item.symbol}`.")
     _sell_smoke_leftovers(ctx, day, args.timeout)
     failed = [order_id for order_id, status, _ in sent if status in ("rejected", "unknown",
                                                                      "not_sent")]
+    failed += [item.symbol for item in breaks]
     store.log_event("warning", "flatten", f"Operator flatten: {len(sent)} order(s) sent, "
                     f"{len(failed)} not accepted.", ts=ctx.now())
     return 1 if failed else 0
@@ -556,11 +568,18 @@ def report_command(args: argparse.Namespace, ctx: Context) -> int:
     if args.kind == "fidelity":
         runs = store.list_runs("close")
         first = date.fromisoformat(runs[0]["session_date"]) if runs else ctx.today()
-        settled = timedelta(minutes=config.execution.reconcile_minutes_after_close) + (
-            runner.RECONCILE_GIVE_UP)
-        days = [item.session_date for item in ctx.broker.calendar(first, ctx.today())
-                if item.close + settled <= now]          # a session still in progress is not missed
-        result = report.fidelity(store, config, days)
+        if ctx.broker is None:                  # a replay journal, or no credentials
+            result = report.fidelity(store, config, [date.fromisoformat(day) for day in
+                                                     report.journal_sessions(store)])
+            result["markdown"] += ("\n\nThe broker calendar was not consulted: the sessions are "
+                                   "those the journal knows of, so a session missed entirely "
+                                   "does not show.")
+        else:
+            settled = timedelta(minutes=config.execution.reconcile_minutes_after_close) + (
+                runner.RECONCILE_GIVE_UP)
+            days = [item.session_date for item in ctx.broker.calendar(first, ctx.today())
+                    if item.close + settled <= now]      # a session still in progress is not missed
+            result = report.fidelity(store, config, days)
     elif args.kind == "performance":
         result = report.performance(store, config)
     elif args.kind == "evaluate":
@@ -582,7 +601,8 @@ def report_command(args: argparse.Namespace, ctx: Context) -> int:
 
 def _public_bars(args: argparse.Namespace, config: Config, env: Mapping[str, str]) -> dict:
     symbols = sorted({*config.universe.groups(), config.evaluation.benchmark})
-    cache = Path(args.cache_dir) if args.cache_dir else runtime_dir(config, env) / "public_data"
+    cache = Path(args.cache_dir) if args.cache_dir else (
+        runtime_dir(config, env, _config_path(args, env)) / "cache")
     bars = load_daily(symbols, cache)
     if config.evaluation.benchmark not in bars:
         raise Failure(f"no public data for the benchmark {config.evaluation.benchmark}")
@@ -614,7 +634,7 @@ def backtest(args: argparse.Namespace, config: Config, env: Mapping[str, str]) -
 def replay(args: argparse.Namespace, config: Config, env: Mapping[str, str]) -> int:
     bars = _public_bars(args, config, env)
     folder = Path(args.store_dir) if args.store_dir else (
-        runtime_dir(config, env) / "replay" / f"{args.start}_{args.end}")
+        runtime_dir(config, env, _config_path(args, env)) / "replay" / f"{args.start}_{args.end}")
     if (folder / "journal.sqlite3").exists():
         raise UsageError(f"{folder} already holds a journal; choose another --store-dir or "
                          "remove it")
@@ -623,8 +643,8 @@ def replay(args: argparse.Namespace, config: Config, env: Mapping[str, str]) -> 
         "sessions": result["sessions"], "statuses": result["statuses"],
         "closed_trades": len(result["trades"]), "open_lots": len(result["open_lots"]),
         "final_equity": result["final_equity"], "journal": result["runtime_dir"]}), indent=2))
-    print(f"Reports on this journal: BOOK_RUNTIME_DIR={folder} python -m book report performance",
-          file=sys.stderr)
+    print(f"Reports on this journal: BOOK_RUNTIME_DIR={folder} python -m book report "
+          "performance|evaluate|costs|fidelity", file=sys.stderr)
     return 0
 
 
@@ -695,7 +715,7 @@ def build_parser() -> argparse.ArgumentParser:
         sub.add_argument("--start", type=_day, required=True)
         sub.add_argument("--end", type=_day, required=True)
         sub.add_argument("--cache-dir", help="public data cache (default: "
-                         "<runtime>/public_data); missing symbols are downloaded")
+                         "<runtime>/cache); missing symbols are downloaded")
         if name == "backtest":
             sub.add_argument("--cost-multiplier", type=float, default=1.0)
         else:
@@ -734,14 +754,19 @@ def _run(args: argparse.Namespace, env: Mapping[str, str], build: Callable[..., 
         if args.end < args.start:
             raise UsageError("--end is before --start")
         return (backtest if args.command == "backtest" else replay)(args, config, env)
+    path = _config_path(args, env)
     try:
-        ctx = build(config, env, offline=_offline(args))
+        ctx = build(config, env, offline=_offline(args), config_path=path)
     except BrokerError as exc:
-        if args.command != "status" or isinstance(exc, PaperLockError):
+        if args.command not in ("status", "report") or isinstance(exc, PaperLockError):
             raise
-        print(f"Broker not available ({exc}).")
-        ctx = build(config, env, offline=True)
+        print(f"Broker not available ({exc}).",
+              file=sys.stderr if args.command == "report" else sys.stdout)
+        ctx = build(config, env, offline=True, config_path=path)
     try:
+        if args.command in _TRADES_BY_HAND:
+            with runner.trader_lock(ctx.store.runtime_dir):
+                return _COMMANDS[args.command](args, ctx)
         return _COMMANDS[args.command](args, ctx)
     finally:
         ctx.store.close()
@@ -764,7 +789,8 @@ def main(argv: Sequence[str] | None = None, *, env: Mapping[str, str] = os.envir
             raise
         usage = isinstance(exc, (UsageError, ConfigError, CredentialsError, PaperLockError))
         known = usage or isinstance(exc, (Failure, BrokerError, StoreError, OSError,
-                                          risk.RiskError, execution.ExecutionError))
+                                          risk.RiskError, execution.ExecutionError,
+                                          runner.LockBusy))
         text = str(exc) if known else f"{type(exc).__name__}: {exc} (use --debug for details)"
         print(f"error: {text}", file=sys.stderr)
         return 2 if usage else 1

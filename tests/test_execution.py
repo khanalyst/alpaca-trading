@@ -19,8 +19,8 @@ import pytest
 from book import execution
 from book.alpaca import BrokerRejected, BrokerUnavailable
 from book.config import Config, ExecutionConfig, from_mapping
-from book.models import (NEW_YORK, Action, BookPlan, Decision, Exposure, Lot, OrderIntent,
-                         Quote, SessionDay, Side)
+from book.models import (NEW_YORK, Action, BookPlan, Decision, Exposure, Group, Instrument, Lot,
+                         OrderIntent, Quote, SessionDay, Side)
 from book.sim import SimBroker, SimMarketData, SimWorld
 from book.store import Store
 
@@ -339,8 +339,7 @@ def test_cls_rejection_falls_back_to_a_limit_and_flags_the_session(env):
     result = submit(env, plan_of(D1, [enter("AAPL", 5, 200.0, sleeve="stock_dip_buy")],
                                  [enter("QQQ", 10, 50.0)]), now)
     assert result.moc_fallback and result.order_ids["AAPL"] == "bk-20260105-close-AAPL-b-r1"
-    assert result.rejected == (("bk-20260105-close-AAPL-b",
-                                "cls orders are not enabled for this account"),)
+    assert result.rejected == ()                 # a fallback, not a rejection
     retry = env.world.orders["bk-20260105-close-AAPL-b-r1"]
     assert (retry.type, retry.time_in_force, retry.qty) == ("limit", "day", 5)
     # The rest of the session goes straight to limit orders, under the base id.
@@ -350,7 +349,7 @@ def test_cls_rejection_falls_back_to_a_limit_and_flags_the_session(env):
     rows = {row["client_order_id"]: row for row in env.store.orders(D1)}
     retired = rows["bk-20260105-close-AAPL-b"]
     assert retired["status"] == "rejected" and retired["settled_at"] is not None
-    assert env.notifier.titles("warning").count("Market-on-close order refused") == 1
+    assert env.notifier.titles("warning") == ["Market-on-close order refused"]
     # Settlement books the entry once, through the replacement order.
     done = settle(env, D1, env.go(D1, 16, 20))
     assert [(lot.symbol, lot.qty) for lot in done.opened] == [("AAPL", 5), ("QQQ", 10)]
@@ -574,10 +573,13 @@ def test_intraday_exits_fill_at_once_and_settle_with_stand_in_prices(env):
     assert env.store.open_lots() == [] and env.world.positions == {}
     # A second request the same session gets its own id; the cap stops a runaway loop.
     lot = held_lot(env, "AAPL", 10, sleeve="stock_dip_buy", price=230.0)
-    ids = [execution.submit_exits([lot], kind="cat", reason="catastrophe_exit", broker=env.broker,
-                                  store=env.store, run_id="monitor-2026-01-06",
-                                  session=env.world.session(D2), now=now, prices={})[0]
-           for _ in range(4)]
+    ids = []
+    for _ in range(4):
+        env.world.inject_position("AAPL", 10)
+        ids += execution.submit_exits([lot], kind="cat", reason="catastrophe_exit",
+                                      broker=env.broker, store=env.store,
+                                      run_id="monitor-2026-01-06",
+                                      session=env.world.session(D2), now=now, prices={})
     assert [item[0][-3:] for item in ids] == ["-r1", "-r2", "-r3", "-r3"]
     assert ids[-1][1] == "not_sent"
 
@@ -619,3 +621,69 @@ def test_foreign_orders_are_found_and_left_alone(env):
     foreign = execution.foreign_orders(env.broker)
     assert [(order.client_order_id, order.symbol) for order in foreign] == [("manual-1", "AAPL")]
     assert env.world.orders["manual-1"].status == "new"
+
+
+# --------------------------------------------------------------------------
+# Regressions from the review
+# --------------------------------------------------------------------------
+
+def test_a_cls_refusal_for_another_reason_is_a_plain_rejection(tmp_path):
+    flags = {"AAPL": Instrument("AAPL", Group.STOCK, tradable=True, shortable=False)}
+    env = Env.build(tmp_path, make_bars(BARS), flags=flags)
+    now = env.go(D1, 15, 44)
+    result = submit(env, plan_of(D1, [enter("AAPL", 5, 200.0, Side.SHORT, "stock_dip_buy")],
+                                 [enter("SPY", 10, 100.0)]), now)
+    assert [order_id for order_id, _ in result.rejected] == ["bk-20260105-close-AAPL-s"]
+    assert not result.moc_fallback and not execution.moc_unsupported(env.store, D1)
+    assert "bk-20260105-close-AAPL-s-r1" not in env.world.orders
+    assert env.world.orders["bk-20260105-close-SPY-b"].time_in_force == "cls"
+    assert env.notifier.titles("warning") == ["1 order(s) rejected or unanswered"]
+    env.store.close()
+
+
+def test_the_cls_window_is_judged_when_each_order_is_sent(env):
+    start = env.go(D1, 15, 44)
+    env.world.set_time(at(D1, 15, 51))                   # the run was slow: past the cutoff
+    result = submit(env, plan_of(D1, [enter("QQQ", 10, 50.0)], [enter("SPY", 3, 100.0)]), start)
+    assert {o.time_in_force for o in env.world.orders.values()} == {"day"}
+    assert not result.rejected and not execution.moc_unsupported(env.store, D1)
+
+
+class LateClsRefusal(SimBroker):
+    """Refuses a cls order as past the cutoff, the way a slow submission would meet."""
+
+    def submit(self, request):
+        if request.time_in_force == "cls":
+            self.world.set_time(at(D1, 15, 50))
+            raise BrokerRejected("orders are not accepted after the cutoff")
+        return super().submit(request)
+
+
+def test_a_refusal_met_after_the_cutoff_falls_back_without_flagging_the_account(env):
+    now = env.go(D1, 15, 44)
+    result = submit(env, plan_of(D1, [enter("QQQ", 10, 50.0)]), now,
+                    broker=LateClsRefusal(env.world))
+    assert result.order_ids == {"QQQ": "bk-20260105-close-QQQ-b-r1"} and result.moc_fallback
+    assert not result.rejected and not execution.moc_unsupported(env.store, D1)
+
+
+def test_the_order_cap_counts_a_fallback_and_its_cls_order_once(env):
+    now = env.go(D1, 15, 44)
+    env.world.reject_next("QQQ", "cls orders are not supported for this account")
+    result = submit(env, plan_of(D1, [enter("QQQ", 10, 50.0)], [enter("SPY", 3, 100.0)]), now,
+                    config=replace(EXEC, max_orders_per_run=2))
+    assert result.not_sent == () and sorted(result.order_ids) == ["QQQ", "SPY"]
+
+
+def test_an_exit_never_sells_more_than_the_broker_holds(env):
+    now = env.go(D2, 11, 0)
+    lot = held_lot(env, "AAPL", 10, sleeve="stock_dip_buy")
+    short = held_lot(env, "XLF", 20, side=Side.SHORT)
+    env.world.inject_position("AAPL", 0)                 # closed outside the book
+    env.world.inject_position("XLF", -5)
+    sent = execution.submit_exits([lot, short], kind="flat", reason="operator_flatten",
+                                  broker=env.broker, store=env.store, run_id="flatten",
+                                  session=env.world.session(D2), now=now, prices={})
+    assert [(order_id, status) for order_id, status, _ in sent] == [
+        ("bk-20260106-flat-AAPL-s", "not_sent"), ("bk-20260106-flat-XLF-b", "not_sent")]
+    assert env.world.orders == {} and env.store.orders(D2) == []

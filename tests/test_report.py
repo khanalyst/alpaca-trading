@@ -10,7 +10,9 @@ from datetime import date, datetime
 import pytest
 
 from book import costs, report, runner
+from book.alpaca import BrokerRejected
 from book.models import UTC, Exposure
+from book.sim import SimBroker
 from book.store import Store
 from tests.test_execution import Env, make_config, random_bars, scenario_bars, scenario_days
 
@@ -236,6 +238,14 @@ def test_evaluate_refuses_before_the_due_date_and_decides_once(journal):
     assert "Pre-registered rule" in early["markdown"] and "6 months at 0.01" in early["markdown"]
     assert store.get_state(report.VERDICTS_KEY) is None
 
+    # On the due date, before that session is reconciled, the data is not complete yet.
+    pending = report.evaluate(store, config, six)
+    assert [item["status"] for item in pending["horizons"]] == ["waiting", "not_due"]
+    assert f"waiting for the reconcile of the first session on or after {six}" in (
+        pending["markdown"])
+    assert store.get_state(report.VERDICTS_KEY) is None
+    _reconciled(store, six)
+
     first = report.evaluate(store, config, six)
     decided, waiting = first["horizons"]
     assert (decided["status"], waiting["status"]) == ("decided", "not_due")
@@ -251,12 +261,19 @@ def test_evaluate_refuses_before_the_due_date_and_decides_once(journal):
     later = date(six.year, six.month, six.day)
     store.record_equity(datetime(2030, 1, 2, 21, 20, tzinfo=UTC), sessions[-1], "close",
                         replace(_account(store), equity=1_000_000.0), Exposure())
+    _reconciled(store, twelve)
     again = report.evaluate(store, config, later.replace(year=later.year + 2))
     assert again["horizons"][0] == decided
     assert again["horizons"][1]["status"] == "decided"
     assert again["horizons"][1]["due"] == twelve.isoformat()
     assert "NOT PASSED" in again["markdown"] or "PASS" in again["markdown"]
     assert set(store.get_state(report.VERDICTS_KEY)) == {"6", "12"}
+
+
+def _reconciled(store: Store, day: date) -> None:
+    """Journal a completed reconcile run for ``day`` (the journal ends earlier)."""
+    run = store.start_run("reconcile", day, config_fingerprint="f", code_version="v")
+    store.finish_run(run["run_id"], "completed", "{}")
 
 
 def _account(store: Store):
@@ -276,9 +293,54 @@ def test_a_verdict_without_enough_data_is_still_final(tmp_path):
     a, b, _, _ = scenario_days(env.world.bars)
     runner.run_close(env.go(a, 15, 44), **env.deps())
     runner.run_reconcile(env.go(a, 16, 20), **env.deps())
+    _reconciled(env.store, report._add_months(a, 6))
     result = report.evaluate(env.store, env.config, report._add_months(a, 6))
     verdict = result["horizons"][0]
     assert (verdict["status"], verdict["passed"], verdict["p_value"], verdict["sessions"]) == (
         "decided", False, None, 0)
     assert "NOT PASSED" in result["markdown"]
+    env.store.close()
+
+
+# --------------------------------------------------------------------------
+# Regressions from the review
+# --------------------------------------------------------------------------
+
+class NoCls(SimBroker):
+    """An account that takes no market-on-close order."""
+
+    def submit(self, request):
+        if request.time_in_force == "cls":
+            raise BrokerRejected("cls orders are not enabled for this account")
+        return super().submit(request)
+
+
+def test_fidelity_counts_a_refused_cls_order_as_a_fallback_not_a_rejection(tmp_path):
+    env = Env.build(tmp_path, scenario_bars())
+    env.broker = NoCls(env.world)
+    days = scenario_days(env.world.bars)
+    for day in days:
+        runner.run_close(env.go(day, 15, 44), **env.deps())
+        runner.run_reconcile(env.go(day, 16, 20), **env.deps())
+    card = report.fidelity(env.store, env.config, days)
+    assert card["moc_fallbacks"] == 3 and list(card["orders_by_type"]) == ["limit/day"]
+    assert card["reject_rate"] == 0.0 and card["criteria"]["rejected_orders_below_2pct"]
+    assert "replaced by a limit order: 3" in card["markdown"]
+    env.store.close()
+
+
+def test_returns_are_not_taken_across_a_session_without_a_close_mark(tmp_path):
+    env = Env.build(tmp_path, scenario_bars())
+    a, b, c, d = scenario_days(env.world.bars)
+    for day in (a, b, c, d):
+        runner.run_close(env.go(day, 15, 44), **env.deps())
+        if day != b:
+            runner.run_reconcile(env.go(day, 16, 20), **env.deps())
+    runner.run_reconcile(env.go(d, 17, 0), session_date=b, **env.deps())    # catch-up: no mark
+    assert [row["session_date"] for row in env.store.equity_closes()] == [
+        a.isoformat(), c.isoformat(), d.isoformat()]
+    assert list(report._returns(env.store).index) == [d.isoformat()]
+    result = report.performance(env.store, env.config)
+    assert result["equity_curve"]["sessions_without_mark"] == 1
+    assert f"Sessions without a close mark: 1 ({b.isoformat()})" in result["markdown"]
     env.store.close()

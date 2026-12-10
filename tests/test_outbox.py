@@ -259,3 +259,13 @@ def test_packets_are_plain_json_with_nulls_for_missing_values(env):
     assert "NaN" not in text and "Infinity" not in text
     leftovers = [path.name for path in (env.store.runtime_dir / "outbox" / A.isoformat()).iterdir()]
     assert sorted(leftovers) == ["close.json", "decision.json"]     # no temp files left behind
+
+
+def test_a_catch_up_packet_never_shows_a_later_sessions_account(env):
+    runner.run_close(env.go(A, 15, 44), **env.deps())
+    env.world.set_drift_bps(-300.0)
+    runner.run_reconcile(env.go(B, 11, 0), session_date=A, **env.deps())
+    packet = load(env, A, "close")
+    check(packet, {**CLOSE_SCHEMA, "account": {key: type(None) for key in ACCOUNT},
+                   "exposure": {key: type(None) for key in SIDES}})
+    assert packet["opened_lots"] and packet["orders"]

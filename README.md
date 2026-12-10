@@ -119,13 +119,13 @@ Keys stay on the machine that runs the book. No key goes into this repository, a
    docker compose run --rm trader python -m book paper-smoke --confirm PAPER --symbol KO
    ```
 
-5. Before 15:45 New York time, learn whether the account accepts market-on-close orders:
+5. Before 15:49 New York time (11 minutes before the close), learn whether the account accepts market-on-close orders:
 
    ```bash
    docker compose run --rm trader python -m book paper-smoke --confirm PAPER --symbol KO --cls
    ```
 
-   If it reports a rejection, set `execution.style: limit_near_close` in `config.yaml`. The runner also falls back to a limit order on its own when a close order is refused.
+   If it reports a rejection, set `execution.style: limit_near_close` in `config.yaml`. The runner also falls back to a limit order on its own when the account refuses the close order type itself.
 
 6. Sell the smoke share (run the first smoke command again, or `flatten`), check that the account is flat, then start the service:
 
@@ -149,7 +149,7 @@ Keys stay on the machine that runs the book. No key goes into this repository, a
    docker compose --profile analyst up -d
    ```
 
-Without Docker: `pip install -r requirements.lock.txt`, export `ALPACA_SECRETS_FILE=deploy/broker.env`, and run `python -m book serve`.
+Without Docker: `pip install -r requirements.lock.txt`, export `ALPACA_SECRETS_FILE=deploy/broker.env`, and run `python -m book serve`. The runtime directory is `BOOK_RUNTIME_DIR` when set, else `paths.runtime_dir` relative to the folder of the config file.
 
 [OPERATIONS.md](OPERATIONS.md) covers the daily routine, every alert and every recovery step.
 
@@ -160,32 +160,32 @@ Without Docker: `pip install -r requirements.lock.txt`, export `ALPACA_SECRETS_F
 | Command | Purpose |
 |---|---|
 | `doctor` | Preflight checks, no orders |
-| `paper-smoke --confirm PAPER [--symbol S] [--cls]` | One-share round trip, or a market-on-close probe |
+| `paper-smoke --confirm PAPER [--symbol S] [--cls] [--timeout SEC]` | One-share round trip, or a market-on-close probe |
 | `serve` | The long-running service |
-| `run-close`, `run-reconcile`, `run-monitor` | Single cycles, for debugging |
+| `run-close`, `run-reconcile [--session-date D]`, `run-monitor` | Single cycles, for debugging; `--session-date` reconciles an earlier session |
 | `status [--offline]` | Risk mode, heartbeat, lots, runs, orders, reconciliation |
 | `pause --reason T`, `resume [--ack-drawdown]` | Block and allow new entries |
 | `kill --reason T`, `unkill` | Block every order; leave that state for paused |
-| `flatten --confirm PAPER` | Close every lot with market orders (pauses first) |
-| `adopt --symbol S [--confirm PAPER]` | Show, then clear, a journal position the broker does not have |
+| `flatten --confirm PAPER [--timeout SEC]` | Close every lot with market orders (pauses first); skips symbols with a working order or a position that does not reconcile |
+| `adopt --symbol S [--confirm PAPER]` | Show a symbol that does not reconcile; with `--confirm`, close its journal lots without trading |
 | `alert-test` | Test every alert channel |
-| `backtest --start D --end D [--cost-multiplier X]` | Back-test the configured book on public daily data |
-| `replay --start D --end D` | Run the live cycles over history in the simulator |
-| `report fidelity\|performance\|evaluate\|costs [--out F]` | Reports from the journal |
+| `backtest --start D --end D [--cost-multiplier X] [--cache-dir DIR]` | Back-test the configured book on public daily data (cache: `<runtime>/cache`) |
+| `replay --start D --end D [--cache-dir DIR] [--store-dir DIR]` | Run the live cycles over history in the simulator (journal: `<runtime>/replay/<start>_<end>`) |
+| `report fidelity\|performance\|evaluate\|costs [--out F]` | Reports from the journal; all four work without broker keys (fidelity then uses the sessions the journal knows) |
 
 Analyst: `python -m book.analyst serve | run --date D [--job J] [--force] | verify-audit | budget | event-risk-study | hypotheses ...`.
 
 ## How the book is scored
 
 1. **Execution fidelity, after 20 sessions** (`report fidelity`): every scheduled run completed, no unreconciled position at any close, median realised cost within twice the assumption, fewer than 2% of orders rejected, and slippage against both the decision price and the official close.
-2. **Performance, once at 6 months and once at 12 months** (`report evaluate`): a one-sided test of annualised alpha over SPY (Newey-West), at 1% and 4% significance. The start date is fixed at the first completed close run. The command refuses before the due date and computes each verdict exactly once.
+2. **Performance, once at 6 months and once at 12 months** (`report evaluate`): a one-sided test of annualised alpha over SPY (Newey-West), at 1% and 4% significance. The start date is fixed at the first completed close run. The command refuses before the due date, waits until a session on or after the due date is reconciled, and then computes each verdict exactly once.
 3. **Costs** (`report costs`): measured one-way cost per symbol and group against the assumptions in `config.yaml`.
 
 `report performance` is available at any time and prints per-sleeve results against the benchmark, with the warning that a few months cannot separate skill from luck.
 
 ## Configuration
 
-`config.yaml` holds everything that is not a secret: the universe (`universe/stocks.csv` for the stock list), the sleeves with the evidence behind each, position sizes and caps, risk limits, execution timing, data feeds, cost assumptions, the evaluation rule and the analyst settings. Unknown keys and wrong types stop the program at start.
+`config.yaml` holds everything that is not a secret: the universe (`universe/stocks.csv` for the stock list), the sleeves with the evidence behind each, position sizes and caps, risk limits, execution timing, data feeds, cost assumptions, the evaluation rule and the analyst settings. Unknown keys, wrong types and out-of-range values stop the program at start, including a bad parameter in a disabled sleeve.
 
 Free-plan data works: completed bars come from the consolidated feed with its 15-minute delay, and the last minutes and quotes come from IEX.
 
@@ -219,7 +219,8 @@ python -m pytest tests -q -p no:cacheprovider
 - Alpaca's paper simulator fills close orders at the quote a few seconds before the close, fills partially at random about one time in ten, and ignores dividends, borrow fees and corporate actions. A split in a held name shows up as a price jump and a warning.
 - Market-on-close support on a given account is unconfirmed until the `--cls` smoke test runs.
 - There is no earnings calendar. The event-gap filter and the observe-only analyst verdicts are the only event awareness.
-- One trader process per account. Do not run `serve` and the single-cycle commands at the same moment.
+- One trader process per account. A lock file (`<runtime>/trader.lock`) stops `serve` and a manual cycle, `flatten`, `adopt` or `paper-smoke` from working on the journal at the same moment: the second one exits with an error, and the service simply tries again later.
+- The back-test applies the minimum-price and dollar-volume filters to split- and dividend-adjusted prices, so a stock that split later can be refused on days when it traded above the floor.
 
 ## History
 

@@ -129,12 +129,26 @@ def _json_safe(value: Any) -> Any:
     return value
 
 
+_MAX_TOKENS = 2 ** 62           # well inside SQLite's integer range
+
+
 def _charged(reported: Any, worst_case: int, lowest: int) -> tuple[int, bool]:
-    """The provider's token count and True when it is a usable report, else
-    the worst case and False."""
+    """The provider's token count (capped at ``_MAX_TOKENS``, so that the
+    audit log can store it) and True when it is a usable report, else the
+    worst case and False."""
     if isinstance(reported, int) and not isinstance(reported, bool) and reported >= lowest:
-        return reported, True
+        return min(reported, _MAX_TOKENS), True
     return worst_case, False
+
+
+def _describe(exc: BaseException) -> str:
+    """``Type: message`` that is always storable, even for an exception whose
+    ``str`` fails or holds a lone surrogate."""
+    try:
+        message = str(exc)
+    except Exception:  # noqa: BLE001 - the description must not fail
+        message = "(message could not be read)"
+    return storable(f"{type(exc).__name__}: {message}")
 
 
 class LLMGateway:
@@ -195,34 +209,47 @@ class LLMGateway:
                     max_output_tokens=max_output, timeout_seconds=config.timeout_seconds,
                     json_schema=json_schema, effort=template.effort)
             except TimeoutError as exc:
-                status, error = "timeout", f"{type(exc).__name__}: {exc}"
+                status, error = "timeout", _describe(exc)
             except Exception as exc:   # noqa: BLE001 - every provider failure becomes an audit row
-                status, error, raw = "error", f"{type(exc).__name__}: {exc}", getattr(exc, "raw", None)
+                status, error, raw = "error", _describe(exc), getattr(exc, "raw", None)
             latency_ms = round((self._timer() - started) * 1000)
 
-            # From here on nothing may raise on what the provider sent: the call is spent.
-            if result is not None:
-                raw = getattr(result, "raw", None)
-                try:
-                    model = None if result.model is None else str(result.model)
-                    text = storable(result.text)
-                    status, error, data = _judge(result.stop, text, validate)
-                except Exception as exc:   # noqa: BLE001 - an unreadable result is still audited
-                    status, error = "error", f"unreadable provider result: {type(exc).__name__}: {exc}"
-            # No prompt costs zero tokens: without a positive input count the whole report is void.
-            input_tokens, input_known = _charged(getattr(result, "input_tokens", None),
-                                                 estimated_input, 1)
-            output_tokens, output_known = _charged(
-                getattr(result, "output_tokens", None) if input_known else None, max_output, 0)
-            if not output_known:
-                note = "usage not reported, charged the worst case"
-                error = f"{error}; {note}" if error else note
-            cost = (input_tokens * config.input_usd_per_mtok
-                    + output_tokens * config.output_usd_per_mtok) / 1_000_000
-            seq = self.audit.append(
-                **record, model_returned=model, response_text=text, response=_json_safe(raw),
-                input_tokens=input_tokens, output_tokens=output_tokens, cost_usd=cost,
-                latency_ms=latency_ms, status=status, error=error, decision=data)
+            # From here on nothing may raise on what the provider sent: the call is
+            # spent, so whatever happens it leaves exactly one audit row.
+            try:
+                if result is not None:
+                    raw = getattr(result, "raw", None)
+                    try:
+                        model = None if result.model is None else storable(str(result.model))
+                        text = storable(result.text)
+                        status, error, data = _judge(result.stop, text, validate)
+                    except Exception as exc:   # noqa: BLE001 - an unreadable result is still audited
+                        status, error = "error", f"unreadable provider result: {_describe(exc)}"
+                # No prompt costs zero tokens: without a positive input count the whole
+                # report is void.
+                input_tokens, input_known = _charged(getattr(result, "input_tokens", None),
+                                                     estimated_input, 1)
+                output_tokens, output_known = _charged(
+                    getattr(result, "output_tokens", None) if input_known else None, max_output, 0)
+                if not output_known:
+                    note = "usage not reported, charged the worst case"
+                    error = f"{error}; {note}" if error else note
+                cost = (input_tokens * config.input_usd_per_mtok
+                        + output_tokens * config.output_usd_per_mtok) / 1_000_000
+                seq = self.audit.append(
+                    **record, model_returned=model, response_text=text, response=_json_safe(raw),
+                    input_tokens=input_tokens, output_tokens=output_tokens, cost_usd=cost,
+                    latency_ms=latency_ms, status=status, error=error, decision=data)
+            except Exception as exc:   # noqa: BLE001 - the attempt is audited as an error
+                status, text, data = "error", None, None
+                seq = self.audit.append(
+                    **record, model_returned=None, response_text=None, response=None,
+                    input_tokens=estimated_input, output_tokens=max_output,
+                    cost_usd=(estimated_input * config.input_usd_per_mtok
+                              + max_output * config.output_usd_per_mtok) / 1_000_000,
+                    latency_ms=latency_ms, status=status,
+                    error=f"the provider's answer could not be recorded ({_describe(exc)}); "
+                          "charged the worst case", decision=None)
         return CallOutcome(status, text if status == "ok" else "", data, seq)
 
     def _budget_refusal(self, now: datetime, estimated_input: int, max_output: int) -> str | None:

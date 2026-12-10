@@ -15,7 +15,7 @@ import yaml
 from book import cli, execution, risk, runner
 from book.alerts import NullNotifier
 from book.alpaca import BrokerUnavailable, CredentialsError
-from book.config import load_config
+from book.config import load_config, runtime_dir
 from book.models import RiskMode, Side
 from book.sim import SimBroker
 from book.store import Store
@@ -43,7 +43,7 @@ class Harness:
     last: cli.Context | None = None
     fail_online: Exception | None = None
 
-    def build(self, config, env_map, *, offline: bool = False) -> cli.Context:
+    def build(self, config, env_map, *, offline: bool = False, config_path=None) -> cli.Context:
         self.offline_calls.append(offline)
         if not offline and self.fail_online is not None:
             raise self.fail_online
@@ -183,7 +183,7 @@ def test_build_context_needs_credentials_before_it_creates_anything(tmp_path, cf
     assert (ctx.broker, ctx.data) == (None, None) and isinstance(ctx.notifier, NullNotifier)
     assert ctx.store.runtime_dir == target and target.is_dir()
     ctx.store.close()
-    assert cli.runtime_dir(config, {}) == tmp_path / "runtime"
+    assert runtime_dir(config, {}, cfg) == tmp_path / "runtime"
 
 
 # --------------------------------------------------------------------------
@@ -558,7 +558,7 @@ def test_backtest_prints_the_summary(cfg, tmp_path, public, capsys):
     assert (summary["sessions"], summary["start"], summary["cost_multiplier"]) == (60, start, 2.0)
     assert summary["trades"] > 0 and set(summary["sleeves"]) <= {item["name"] for item in SLEEVES}
     assert public["symbols"] == ["AAPL", "JPM", "QQQ", "SPY", "XLF"]
-    assert public["cache_dir"] == tmp_path / "rt" / "public_data" and not (tmp_path / "rt").exists()
+    assert public["cache_dir"] == tmp_path / "rt" / "cache" and not (tmp_path / "rt").exists()
     assert cli.main(["--config", str(cfg), "backtest", "--start", end, "--end", start],
                     env=env_map) == 2
     assert "--end is before --start" in capsys.readouterr().err
@@ -594,3 +594,71 @@ def test_research_commands_fail_cleanly_without_benchmark_data(cfg, tmp_path, mo
 def test_module_entry_point_exists():
     import book.__main__ as entry
     assert entry.main is cli.main and Side.LONG.sign == 1
+
+
+# --------------------------------------------------------------------------
+# Regressions from the review
+# --------------------------------------------------------------------------
+
+def test_flatten_leaves_a_symbol_that_does_not_reconcile_alone(h, days, capsys):
+    a, b = days[0], days[1]
+    h.day_cycle(a)
+    h.env.world.inject_position("SPY", 0)                # closed outside the book
+    h.env.go(b, 10, 0)
+    assert h.run("flatten", "--confirm", "PAPER") == 1
+    out = capsys.readouterr().out
+    assert "Skipped SPY: the journal holds +80 and the broker +0" in out and "adopt" in out
+    assert list(h.env.world.orders.keys() - {f"bk-{a:%Y%m%d}-close-SPY-b",
+                                             f"bk-{a:%Y%m%d}-close-QQQ-s"}) == [
+        f"bk-{b:%Y%m%d}-flat-QQQ-b"]
+    assert "SPY" not in h.env.world.positions
+    assert [lot.symbol for lot in h.env.store.open_lots()] == ["SPY"]
+
+
+def test_doctor_fails_when_history_came_from_the_fallback_feed(h, days, capsys):
+    h.env.go(days[0], 11, 0)
+    h.env.data.last_history_feed = "iex"
+    assert h.run("doctor") == 1
+    out = capsys.readouterr().out
+    assert "[FAIL] daily bar: Failure: daily history came from the iex feed, not sip" in out
+
+
+def test_report_fidelity_works_on_the_journal_without_credentials(h, days, capsys):
+    for day in days:
+        h.day_cycle(day)
+    h.fail_online = CredentialsError("set ALPACA_API_KEY and ALPACA_SECRET_KEY")
+    assert h.run("report", "fidelity") == 0
+    captured = capsys.readouterr()
+    assert "Sessions expected: 4. Close runs completed: 4." in captured.out
+    assert "The broker calendar was not consulted" in captured.out
+    assert "Broker not available" in captured.err and h.offline_calls == [False, True]
+
+
+def test_a_failed_cycle_logs_no_traceback_unless_debug(h, days, caplog, monkeypatch):
+    h.env.go(days[0], 15, 44)
+
+    def broken(*args, **kwargs):
+        raise KeyError("feed answered with an unexpected payload")
+
+    monkeypatch.setattr(h.env.data, "daily_bars", broken)
+    caplog.set_level("WARNING", logger="book.runner")
+    assert h.run("run-close") == 1
+    [record] = [item for item in caplog.records if item.name == "book.runner"]
+    assert record.getMessage().startswith("close run failed: KeyError")
+    assert record.exc_info is None
+    caplog.clear()
+    caplog.set_level("DEBUG", logger="book.runner")
+    assert h.run("run-close") == 1
+    assert [item.exc_info is not None for item in caplog.records if item.name == "book.runner"
+            and item.levelname == "ERROR"] == [True]
+
+
+def test_trading_commands_refuse_while_another_process_holds_the_journal(h, days, capsys):
+    h.day_cycle(days[0])
+    h.env.go(days[1], 10, 0)
+    with runner.trader_lock(h.env.store.runtime_dir):
+        assert h.run("flatten", "--confirm", "PAPER") == 1
+        assert h.run("run-close") == 1
+    err = capsys.readouterr().err
+    assert err.count("error: another process is working on this journal") == 2
+    assert mode_of(h) is RiskMode.RUNNING and len(h.env.world.orders) == 2

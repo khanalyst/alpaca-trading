@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 from ..alerts import build_notifier
-from ..config import Config, load_config
+from ..config import Config, load_config, runtime_dir
 from ..models import NEW_YORK, UTC
 from .audit import AuditLog, removed_log
 from .event_risk import event_risk_study
@@ -34,8 +34,7 @@ def _now() -> datetime:
 
 def resolve_paths(config: Config, config_path: Path, env: Mapping[str, str]) -> AnalystPaths:
     """Outbox and analyst directories from the environment and the config."""
-    runtime = Path(env["BOOK_RUNTIME_DIR"]) if env.get("BOOK_RUNTIME_DIR") \
-        else config.paths.runtime(config_path.resolve().parent)
+    runtime = runtime_dir(config, env, config_path)
     analyst = Path(env["BOOK_ANALYST_DIR"]) if env.get("BOOK_ANALYST_DIR") else runtime / "analyst"
     return AnalystPaths(outbox_dir=runtime / "outbox", analyst_dir=analyst)
 
