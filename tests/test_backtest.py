@@ -110,6 +110,16 @@ def test_cost_multiplier_scales_the_assumed_cost_and_zero_removes_it():
     assert double.trades["exit_price"].iloc[0] == pytest.approx(215.0 * 0.9996)
 
 
+def test_measured_costs_replace_the_assumption_by_symbol_then_by_group():
+    bars = {"SPY": frame(STORY)}
+    by_symbol = run_backtest(config([DIP]), bars, one_way_costs={"SPY": 10.0, "index_etf": 1.0},
+                             **span(bars["SPY"]))
+    assert by_symbol.trades["entry_price"].iloc[0] == pytest.approx(180.0 * 1.001)
+    by_group = run_backtest(config([DIP]), bars, one_way_costs={"index_etf": 5.0},
+                            **span(bars["SPY"]))
+    assert by_group.trades["exit_price"].iloc[0] == pytest.approx(215.0 * 0.9995)
+
+
 def test_lot_still_open_at_the_end_is_reported_and_marked_to_market():
     bars = {"SPY": frame(STORY[:61] + [181.0])}
     result = run_backtest(config([DIP]), bars, **span(bars["SPY"]))
@@ -239,8 +249,6 @@ def every_rule_config():
          "priority": 30, "size_multiplier": 0.5,
          "params": {"rsi_period": 2, "rsi_above": 80, "trend_sma": 50, "exit_sma": 5,
                     "max_hold_days": 5}},
-        {"name": "strong", "kind": "strong_close_fade", "side": "short", "groups": etf,
-         "priority": 40, "params": {"ibs_above": 0.8, "trend_sma": 20, "max_hold_days": 1}},
         {"name": "xs", "kind": "xs_reversal", "side": "long", "groups": stock, "priority": 50,
          "params": {"lookback_days": 5, "names_per_side": 2, "sector_neutral": 1}},
     ]
@@ -279,7 +287,7 @@ def test_backtest_does_not_look_ahead():
 
     # The comparison is meaningful: every sleeve traded, on both sides, and
     # decisions kept coming after the cut.
-    assert set(full.trades["sleeve"]) == {"dip", "weak", "fade", "strong", "xs"}
+    assert set(full.trades["sleeve"]) == {"dip", "weak", "fade", "xs"}
     assert set(full.trades["side"]) == {"long", "short"}
     assert len(expected) > 200 and len(full.decisions) > len(expected)
     assert altered.decisions != full.decisions

@@ -506,7 +506,8 @@ def test_reports_from_the_command_line(h, days, tmp_path, capsys):
     h.env.go(days[3], 20, 0)
     assert h.run("report", "fidelity") == 0
     out = capsys.readouterr().out
-    assert "Overall: PASS." in out and h.offline_calls == [False]
+    assert "Overall: NOT YET DUE (4 of 20 sessions so far)." in out
+    assert h.offline_calls == [False]
     assert h.run("report", "performance") == 0
     assert "Sample-size warning" in capsys.readouterr().out
     assert h.run("report", "evaluate") == 0
@@ -522,7 +523,7 @@ def test_fidelity_does_not_count_a_session_still_in_progress(h, days, capsys):
     h.day_cycle(days[0])
     h.env.go(days[1], 11, 0)
     assert h.run("report", "fidelity") == 0
-    assert "Overall: PASS." in capsys.readouterr().out
+    assert "Sessions expected: 1." in capsys.readouterr().out
     h.env.go(days[2], 11, 0)                              # the whole of the second session missed
     assert h.run("report", "fidelity") == 0
     out = capsys.readouterr().out
@@ -581,6 +582,19 @@ def test_replay_leaves_a_journal_that_the_reports_can_read(cfg, tmp_path, public
     assert cli.main(["--config", str(cfg), "report", "performance"],
                     env={"BOOK_RUNTIME_DIR": str(folder)}) == 0
     assert f"| total | {result['closed_trades']} |" in capsys.readouterr().out
+
+
+def test_backtest_can_use_the_costs_measured_from_the_journal(cfg, tmp_path, public, capsys):
+    index = public["bars"]["SPY"].index
+    start, end = index[270].date().isoformat(), index[-1].date().isoformat()
+    env_map = {"BOOK_RUNTIME_DIR": str(tmp_path / "rt")}
+    argv = ["--config", str(cfg), "backtest", "--start", start, "--end", end, "--measured-costs"]
+    assert cli.main(argv, env=env_map) == 1
+    assert "--measured-costs needs a journal" in capsys.readouterr().err
+    Store(tmp_path / "rt").close()                      # an empty journal: the assumptions stand
+    assert cli.main(argv, env=env_map) == 0
+    summary = json.loads(capsys.readouterr().out)
+    assert summary["measured_costs"] == {"index_etf": 2.0, "sector_etf": 2.0, "stock": 3.0}
 
 
 def test_research_commands_fail_cleanly_without_benchmark_data(cfg, tmp_path, monkeypatch, capsys):

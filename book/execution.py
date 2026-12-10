@@ -23,7 +23,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from typing import Collection, Mapping, Sequence
 
-from .alpaca import OWN_ORDER_PREFIX, BrokerError, BrokerRejected
+from .alpaca import OWN_ORDER_PREFIX, BrokerError, BrokerRejected, NotSent
 from .config import ExecutionConfig
 from .interfaces import Broker, Notifier
 from .models import (Action, BookPlan, BrokerOrder, Decision, FillAllocation, Lot, OrderIntent,
@@ -165,12 +165,36 @@ def has_exit(intent: OrderIntent) -> bool:
     return any(part.action is Action.EXIT for part in intent.parts)
 
 
+_UNKNOWN_EVENT = "order_unknown"
+
+
+def _unanswered_ids(store: Store) -> set[str]:
+    return {(row["detail"] or {}).get("client_order_id", "")
+            for row in store.events(min_level="warning") if row["kind"] == _UNKNOWN_EVENT}
+
+
+def note_unanswered(store: Store, order_id: str, error: BrokerError) -> None:
+    """Journal that a submission of ``order_id`` got no answer.  From then on
+    the order may still reach the broker: its id is never given up for
+    another, and nothing else is sent in its symbol, until the broker shows
+    the order or the session is over (``settle`` after the close)."""
+    store.log_event("warning", _UNKNOWN_EVENT,
+                    f"{order_id}: no answer from the broker ({error}); the intent stays open and "
+                    "is resolved by its id later", detail={"client_order_id": order_id})
+
+
 def unknown_outcome(store: Store, order_id: str) -> bool:
-    """True when a submission of ``order_id`` went unanswered: the order may
-    still reach the broker, so its id must not be given up for another."""
-    return any(row["kind"] == "order_unknown"
-               and (row["detail"] or {}).get("client_order_id") == order_id
-               for row in store.events(min_level="warning"))
+    """True when a submission of ``order_id`` went unanswered (``note_unanswered``)."""
+    return order_id in _unanswered_ids(store)
+
+
+def unanswered(store: Store, session_date: date, symbol: str | None = None) -> list[dict]:
+    """The session's order rows, of any kind and side, that are still open
+    intents after an unanswered submission: each may still reach the broker."""
+    tainted = _unanswered_ids(store)
+    return [row for row in store.orders(session_date)
+            if row["status"] == INTENT_STATUS and not row["settled_at"]
+            and row["client_order_id"] in tainted and symbol in (None, row["symbol"])]
 
 
 class _Desk:
@@ -193,6 +217,12 @@ class _Desk:
         self.not_sent: list[str] = []
         self.moc_fallback = False
         self.clock_failed = False
+        # What an earlier pass of this run already journalled and reported:
+        # the broker's answers, and the submissions that went unanswered.
+        # They are counted again but never journalled or alerted again.
+        self.answered_before = {key for key, row in self.rows.items()
+                                if row["status"] != INTENT_STATUS}
+        self.silent_before = _unanswered_ids(store)
 
     def broker_window(self) -> bool | None:
         """Whether the broker's clock, read now, is inside the cls window;
@@ -288,12 +318,12 @@ class _Desk:
             self.store.mark_order(request.client_order_id, "rejected", reject_reason=exc.reason)
             self.note(request.client_order_id, "rejected", exc.reason)
             return
+        except NotSent:                                 # nothing posted: the same id is tried again
+            self.unknown.append(request.client_order_id)
+            return
         except BrokerError as exc:                      # outcome unknown: the intent stays open
             self.unknown.append(request.client_order_id)
-            self.store.log_event("warning", "order_unknown",
-                                 f"{request.client_order_id}: no answer from the broker ({exc}); "
-                                 "the intent stays open and is resolved by its id later",
-                                 detail={"client_order_id": request.client_order_id})
+            note_unanswered(self.store, request.client_order_id, exc)
             return
         self.store.update_order(order)
         self.note(order.client_order_id, order.status, order.reject_reason)
@@ -317,7 +347,12 @@ class _Desk:
         it under the next free retry id (``-r1`` and so on).  The retired order
         is marked settled at once: its decisions are booked through the
         replacement.  None, with the order counted as rejected, when the
-        session's retry ids are used up."""
+        session's retry ids are used up.  None, with the order still unknown,
+        when a submission of it went unanswered: it may yet reach the broker,
+        so it is neither retired nor settled; ``settle`` resolves it later."""
+        if unknown_outcome(self.store, request.client_order_id):
+            self.unknown.append(request.client_order_id)
+            return None
         free = [key for key in close_order_ids(self.day, intent.symbol, intent.side)
                 if key not in self.rows]
         if not free:
@@ -343,9 +378,20 @@ class _Desk:
     def note(self, order_id: str, status: str, reason: str) -> None:
         if status == "rejected":
             self.rejected.append((order_id, reason))
-            self.store.log_event("warning", "order_rejected", f"{order_id} rejected: {reason}")
+            if order_id not in self.answered_before:
+                self.store.log_event("warning", "order_rejected", f"{order_id} rejected: {reason}")
         else:
             self.accepted.append(order_id)
+
+    def new_rejections(self) -> dict[str, str]:
+        """Rejections first learned in this pass."""
+        return {order_id: reason for order_id, reason in self.rejected
+                if order_id not in self.answered_before}
+
+    def new_silences(self) -> list[str]:
+        """Ids left unknown in this pass that no earlier pass reported."""
+        return [order_id for order_id in dict.fromkeys(self.unknown)
+                if order_id not in self.silent_before]
 
 
 def submit_plan(plan: BookPlan, *, broker: Broker, store: Store, run_id: str,
@@ -373,9 +419,10 @@ def submit_plan(plan: BookPlan, *, broker: Broker, store: Store, run_id: str,
                    + ", ".join(desk.not_sent))
         store.log_event("critical", "order_cap", message)
         notifier.send("critical", "Order cap reached", message)
-    if desk.rejected or desk.unknown:
-        lines = [f"{order_id}: {reason}" for order_id, reason in desk.rejected]
-        lines += [f"{order_id}: no answer from the broker" for order_id in desk.unknown]
+    lines = [f"{order_id}: {reason}" for order_id, reason in desk.new_rejections().items()]
+    lines += [f"{order_id}: no answer from the broker, or not sent yet; asked again by its id"
+              for order_id in desk.new_silences()]
+    if lines:
         notifier.send("warning", f"{len(lines)} order(s) rejected or unanswered", "\n".join(lines))
     _alert_lost_exits(plan, desk, store, notifier)
     return SubmitResult(desk.order_ids, tuple(desk.accepted), tuple(desk.rejected),
@@ -384,9 +431,10 @@ def submit_plan(plan: BookPlan, *, broker: Broker, store: Store, run_id: str,
 
 def _alert_lost_exits(plan: BookPlan, desk: _Desk, store: Store, notifier: Notifier) -> None:
     """One critical alert, naming the lots, for every exit that ends the pass
-    rejected, unanswered or cut by the order cap: the lot stays open."""
-    failed = dict(desk.rejected) | {order_id: "no answer from the broker yet"
-                                    for order_id in desk.unknown}
+    rejected, unanswered or cut by the order cap: the lot stays open.  An
+    outcome an earlier pass of the run already reported is not repeated."""
+    failed = desk.new_rejections() | {order_id: "no answer from the broker yet"
+                                      for order_id in desk.new_silences()}
     lost: list[str] = []
     for intent in plan.orders:
         lots = [part.lot_id or "" for part in intent.parts if part.action is Action.EXIT]
@@ -421,6 +469,12 @@ def submit_exits(lots: Sequence[Lot], *, kind: str, reason: str, broker: Broker,
         side = "sell" if group[0].side is Side.LONG else "buy"
         ids = [client_order_id(day, kind, symbol, side, retry) for retry in range(_MAX_RETRY + 1)]
         order_id = next((item for item in ids if item not in journalled), None)
+        waiting = unanswered(store, day, symbol)
+        if waiting:
+            out.append((waiting[-1]["client_order_id"], "not_sent",
+                        f"the earlier order {waiting[-1]['client_order_id']} went unanswered and "
+                        "may still reach the broker"))
+            continue
         if order_id is None:
             out.append((ids[-1], "not_sent", "retry limit reached for this session"))
             continue
@@ -444,7 +498,12 @@ def submit_exits(lots: Sequence[Lot], *, kind: str, reason: str, broker: Broker,
             store.mark_order(order_id, "rejected", reject_reason=exc.reason)
             out.append((order_id, "rejected", exc.reason))
             continue
+        except NotSent as exc:
+            store.mark_order(order_id, "canceled", reject_reason=str(exc))
+            out.append((order_id, "not_sent", str(exc)))
+            continue
         except BrokerError as exc:
+            note_unanswered(store, order_id, exc)
             out.append((order_id, "unknown", str(exc)))
             continue
         store.update_order(order)
@@ -525,9 +584,13 @@ def settle(session_date: date, *, broker: Broker, store: Store,
     the benchmark's close.  Symbols whose decisions net to zero have no order
     and are booked with ``allocate_cross``.  ``only_kinds`` limits the pass to
     those order kinds and skips the crosses (the monitor settles intraday
-    exits this way, with current prices standing in for the closes).
+    exits this way, with current prices standing in for the closes).  Such
+    an in-session pass leaves an unanswered intent with no trace at the
+    broker pending, because it may still arrive; the pass after the close
+    settles it as never having reached the broker.
     """
     ledger = _Ledger(store, session_date, official_closes.get(benchmark_symbol))
+    tainted = _unanswered_ids(store) if only_kinds is not None else set()
     settled: list[str] = []
     pending: list[str] = []
     rejected: list[tuple[str, str]] = []
@@ -538,6 +601,9 @@ def settle(session_date: date, *, broker: Broker, store: Store,
         order = broker.get_order(order_id)
         if order is not None and order.is_open:
             store.update_order(order)
+            pending.append(order_id)
+            continue
+        if order is None and row["status"] == INTENT_STATUS and order_id in tainted:
             pending.append(order_id)
             continue
         close = official_closes.get(row["symbol"])

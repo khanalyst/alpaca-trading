@@ -68,6 +68,11 @@ class BrokerRejected(BrokerError):
         self.reason = reason
 
 
+class NotSent(BrokerError):
+    """``submit`` stopped before it posted anything.  The client id is still
+    clean: nothing under it can reach the broker from this attempt."""
+
+
 class PaperLockError(BrokerError):
     """Something tried to point the adapter away from the paper endpoint."""
 
@@ -358,8 +363,15 @@ class AlpacaBroker:
 
         Nothing is sent while Alpaca's clock says the market is closed or
         within its last seconds, because Alpaca would queue the order for the
-        next session.  Limit prices are rounded to the tick Alpaca accepts."""
-        clock = self.clock()
+        next session.  Limit prices are rounded to the tick Alpaca accepts.
+        ``NotSent`` when that clock cannot be read: no order was posted."""
+        try:
+            clock = self.clock()
+        except PaperLockError:
+            raise
+        except BrokerError as exc:
+            raise NotSent(f"not sent: the broker clock could not be read ({exc})",
+                          exc.status) from exc
         to_close = (clock.next_close - clock.now).total_seconds()
         if not clock.is_open or to_close < _MIN_SECONDS_TO_CLOSE:
             existing = self.get_order(request.client_order_id)

@@ -73,15 +73,19 @@ def fidelity(store: Store, config: Config,
     """The execution scorecard over the latest
     ``evaluation.fidelity_review_sessions`` sessions since the first close run.
 
-    Pass criteria: every scheduled close and reconcile run completed; no
+    Pass criteria: the review window is full (that many sessions since the
+    first close run); every scheduled close and reconcile run completed; no
     unreconciled position at any close; the median realised one-way cost of
     each group within twice its assumption; fewer than 2% of sent orders
-    rejected.  A criterion without data is reported as such and does not pass.
+    rejected.  A criterion without data is reported as such and does not
+    pass.  Until the window is full the card is NOT YET DUE, unless another
+    criterion has already failed.
     """
     runs = store.list_runs("close")
     first = date.fromisoformat(runs[0]["session_date"]) if runs else None
     window = [day for day in sorted(broker_calendar_sessions) if first and day >= first]
-    window = window[-config.evaluation.fidelity_review_sessions:]
+    review = config.evaluation.fidelity_review_sessions
+    window = window[-review:]
     if not window:
         text = "# Execution fidelity\n\nNo close run has been journalled yet."
         return {"sessions_expected": 0, "criteria": {}, "passed": False, "markdown": text}
@@ -149,6 +153,7 @@ def fidelity(store: Store, config: Config,
     unsettled = [row["client_order_id"] for row in orders if not row["settled_at"]]
 
     criteria = {
+        "review_window_complete": len(window) >= review,
         "every_scheduled_run_completed": (
             schedule["close_runs_completed"] == schedule["sessions_expected"] == reconciled),
         "no_unreconciled_position_at_any_close": not breaks,
@@ -170,6 +175,10 @@ def fidelity(store: Store, config: Config,
     def verdict(value: bool | None) -> str:
         return "NO DATA" if value is None else "PASS" if value else "FAIL"
 
+    others = [value for name, value in criteria.items() if name != "review_window_complete"]
+    overall = ("PASS" if report["passed"] else "NOT PASSED" if False in others
+               else f"NOT YET DUE ({len(window)} of {review} sessions so far)")
+
     parts = [
         f"# Execution fidelity, {start} to {end}",
         f"Sessions expected: {schedule['sessions_expected']}. Close runs completed: "
@@ -190,9 +199,10 @@ def fidelity(store: Store, config: Config,
         f"Unsettled orders: {', '.join(unsettled) or 'none'}. Alerts: {alerts['critical']} "
         f"critical, {alerts['warning']} warning, {alerts['info']} info.",
         "## Criteria",
-        "\n".join(f"- {verdict(value)}: {name.replace('_', ' ')}"
+        "\n".join("- " + ("NOT YET" if name == "review_window_complete" and not value
+                          else verdict(value)) + f": {name.replace('_', ' ')}"
                   for name, value in criteria.items()),
-        f"Overall: {'PASS' if report['passed'] else 'NOT PASSED'}."]
+        f"Overall: {overall}."]
     return {**report, "markdown": "\n\n".join(parts)}
 
 
@@ -250,7 +260,10 @@ def _sessions_without_mark(store: Store, until: date | None = None) -> list[str]
 def _returns(store: Store, until: date | None = None) -> pd.DataFrame:
     """Close-to-close returns of the book and of the benchmark between
     consecutive sessions that both have an equity mark.  A return across a
-    session without a mark is left out rather than counted as one day."""
+    session without a mark is left out rather than counted as one day.  Only
+    returns after the evaluation start count: the start session's own return
+    precedes the first decision, and earlier marks (a killed or failing book)
+    are not the book's results."""
     equity = pd.Series({row["session_date"]: row["equity"] for row in store.equity_closes()},
                        dtype=float)
     benchmark = pd.Series(store.get_state(BENCHMARK_CLOSES_KEY) or {}, dtype=float)
@@ -263,8 +276,9 @@ def _returns(store: Store, until: date | None = None) -> pd.DataFrame:
     consecutive = [False][:len(days)] + [position[after] - position[before] == 1
                                          for before, after in zip(days, days[1:])]
     returns = pd.DataFrame({"book": frame["book"].pct_change(),
-                            "benchmark": frame["benchmark"].pct_change()})
-    return returns[consecutive]
+                            "benchmark": frame["benchmark"].pct_change()})[consecutive]
+    start = store.get_state(EVALUATION_START_KEY)
+    return returns[returns.index > start] if start else returns.iloc[:0]
 
 
 def _regression(returns: pd.DataFrame) -> dict[str, Any] | None:
@@ -284,7 +298,8 @@ def performance(store: Store, config: Config) -> dict[str, Any]:
             ("long", "side", "long"), ("short", "side", "short"), ("ETF", "kind", "etf"),
             ("stock", "kind", "stock"))})
     stats = {label: _trade_stats(rows) for label, rows in cuts.items()}
-    marks = [row["equity"] for row in store.equity_closes()]
+    start = store.get_state(EVALUATION_START_KEY) or "9999"
+    marks = [row["equity"] for row in store.equity_closes() if row["session_date"] >= start]
     returns = _returns(store)
     curve: dict[str, Any] = {"sessions": len(marks)}
     if len(marks) > 1:
@@ -457,10 +472,10 @@ def costs(store: Store, config: Config, *, min_fills: int = 20) -> dict[str, Any
         _table(["group", "fills", "median", "mean", "assumed", "median / assumed",
                 f"measured (at least {min_fills} fills)"],
                [list(row.values()) for row in rows]),
-        "## Cost used per group and symbol",
+        "## Cost per group and symbol used by `backtest --measured-costs`",
         _table(["key", "bps"], [[key, float(value)] for key, value in model.items()]),
         "A group or symbol with too few fills keeps the configured assumption (or its group's "
-        "measured median)."]
+        "measured median). A plain `backtest` uses the assumptions in config.yaml."]
     return {"groups": rows, "model": model, "symbols": symbols, "markdown": "\n\n".join(parts)}
 
 

@@ -22,7 +22,7 @@ from requests.exceptions import ConnectionError as HttpConnectionError, Timeout
 import book.alpaca as adapter
 from book.alpaca import (AlpacaBroker, AlpacaMarketData, BrokerError, BrokerRejected,
                          BrokerUnavailable, CredentialsError, FractionalPositionError,
-                         PaperLockError, connect, load_credentials)
+                         NotSent, PaperLockError, connect, load_credentials)
 from book.config import Config, DataConfig
 from book.interfaces import Broker, MarketData
 from book.models import NEW_YORK, UTC, OrderRequest, SessionDay
@@ -407,8 +407,10 @@ def test_nothing_is_sent_when_the_market_is_closed(broker, trading):
     assert order.filled_at == datetime(2026, 12, 10, 21, 0, 1, tzinfo=UTC)
     assert trading.count("submit_order") == 0
 
+    # An unreadable clock stops the submission before any POST, so the id is
+    # not tainted as unanswered: NotSent, never BrokerUnavailable.
     trading.failures["get_clock"] = [Timeout("slow")] * 3
-    with pytest.raises(BrokerUnavailable):
+    with pytest.raises(NotSent, match="clock could not be read"):
         broker.submit(OrderRequest("bk-20261210-close-QQQ-b", "QQQ", "buy", 1))
     assert trading.count("submit_order") == 0
 

@@ -3,6 +3,7 @@ risk modes, and the service loop."""
 
 from __future__ import annotations
 
+import json
 import threading
 from dataclasses import replace
 from datetime import date, datetime, timedelta
@@ -15,9 +16,9 @@ from book.models import Exposure, ProvisionalBar, RiskMode, Side
 from book.sim import SimBroker, SimMarketData
 from book.store import Store, read_heartbeat
 from tests.test_execution import BARS as SMALL_BARS
-from tests.test_execution import (D2, Dies, Env, FlakyBroker, RejectingBroker, Unanswering, at,
-                                  enter, held_lot, leave, make_bars, make_config, plan_of,
-                                  scenario_bars, scenario_days)
+from tests.test_execution import (D2, Dies, Env, FlakyBroker, Ghost, RejectingBroker,
+                                  Unanswering, at, enter, held_lot, leave, make_bars, make_config,
+                                  plan_of, scenario_bars, scenario_days)
 
 BARS = scenario_bars()
 A, B, C, D = scenario_days(BARS)
@@ -392,15 +393,56 @@ def test_reconcile_waits_for_the_official_close_then_books_everything(env):
     assert len(env.store.open_lots()) == 4 and len(env.store.equity_closes()) == 1
 
 
-def test_after_sixty_minutes_the_last_known_price_stands_in(env):
+def test_booked_symbols_and_the_benchmark_never_take_a_stand_in_close(env):
+    # A stand-in would enter the lots, the benchmark series and the per-trade
+    # excess for good, so the session waits for its official closes however
+    # long that takes, and a later catch-up finishes it.
     close(env, B)
     data = LateData(env.world)
-    assert reconcile(env, B, 16, 59, data=data)["status"] == "waiting_for_official_close"
-    booked = reconcile(env, B, 17, 0, data=data)
-    assert booked["status"] == "completed" and booked["opened_lots"] == 4
-    assert booked["stand_in_closes"] == ["AAPL", "QQQ", "SPY", "XLF"]
+    for hour, minute in ((16, 59), (17, 0), (18, 30)):
+        assert reconcile(env, B, hour, minute, data=data)["status"] == \
+            "waiting_for_official_close"
+    assert env.store.get_run("reconcile", B) is None and env.store.open_lots() == []
+    assert B.isoformat() not in (env.store.get_state(runner.BENCHMARK_CLOSES_KEY) or {})
+    data.published = True
+    booked = runner.run_reconcile(env.go(C, 9, 0), **env.deps(), session_date=B)
+    assert booked["status"] == "completed" and booked["stand_in_closes"] == []
+    true_close = float(BARS["SPY"]["close"].loc[pd.Timestamp(B)])
+    assert env.store.get_state(runner.BENCHMARK_CLOSES_KEY)[B.isoformat()] == true_close
+    assert {lot.benchmark_entry_price for lot in env.store.open_lots()} == {true_close}
+
+
+class HiddenSymbolData(SimMarketData):
+    """Daily bars without today's bar of one symbol, and minute bars that
+    show a price from after the session."""
+
+    hidden = "QQQ"
+
+    def daily_bars(self, symbols, start, end):
+        out = super().daily_bars(symbols, start, end)
+        today = pd.Timestamp(self.world.now.date())
+        frame = out.get(self.hidden)
+        if frame is not None:
+            out[self.hidden] = frame[frame.index < today]
+        return out
+
+    def session_bars(self, symbols, session, asof):
+        return {symbol: replace(bar, last=999.0)
+                for symbol, bar in super().session_bars(symbols, session, asof).items()}
+
+
+def test_only_a_merely_marked_symbol_takes_its_last_daily_close_as_a_stand_in(env):
+    session(env, A)                                     # QQQ is held on B but not traded
+    close(env, B)
+    booked = reconcile(env, B, data=HiddenSymbolData(env.world))
+    assert booked["status"] == "completed" and booked["stand_in_closes"] == ["QQQ"]
     assert "No official close" in env.notifier.titles("warning")
-    assert all(lot.benchmark_entry_price for lot in env.store.open_lots())
+    marks = env.store.get_state(runner.BENCHMARK_CLOSES_KEY)
+    assert marks[B.isoformat()] == float(BARS["SPY"]["close"].loc[pd.Timestamp(B)])
+    packet = json.loads((env.store.runtime_dir / "outbox" / B.isoformat() / "close.json")
+                        .read_text())
+    qqq = next(lot for lot in packet["open_lots"] if lot["symbol"] == "QQQ")
+    assert qqq["last_price"] == float(BARS["QQQ"]["close"].loc[pd.Timestamp(A)])   # never 999
 
 
 class StickyBroker(SimBroker):
@@ -606,7 +648,7 @@ def test_tick_sequences_a_whole_session(env):
     assert env.notifier.titles("critical") == []
 
 
-def test_tick_retries_the_reconcile_every_five_minutes_then_gives_up_loudly(env):
+def test_tick_retries_the_reconcile_every_five_minutes_and_the_catch_up_finishes_it(env):
     close(env, B)
     data = LateData(env.world)
     env.data = data
@@ -615,8 +657,11 @@ def test_tick_retries_the_reconcile_every_five_minutes_then_gives_up_loudly(env)
     assert tries[:3] == [("16:20", "reconcile:waiting_for_official_close"),
                          ("16:25", "reconcile:waiting_for_official_close"),
                          ("16:30", "reconcile:waiting_for_official_close")]
-    assert tries[-1] == ("17:00", "reconcile:completed") and len(tries) == 9
-    assert env.notifier.titles("critical") == []
+    assert tries[-1] == ("17:00", "reconcile:waiting_for_official_close") and len(tries) == 9
+    assert env.notifier.titles("critical") == ["Session not reconciled"]
+    log = run_day(env, C, (8, 0), (8, 0))               # the next day's start-up catch-up
+    assert ("08:00", "catch_up_reconcile:completed") in log
+    assert env.notifier.titles("critical") == ["Session not reconciled"]
 
 
 def test_tick_gives_up_on_a_session_that_cannot_be_reconciled(env):
@@ -1100,23 +1145,6 @@ def test_a_session_missed_entirely_is_known_and_no_return_spans_it(env):
     assert report._sessions_without_mark(env.store) == [B.isoformat()]
 
 
-class AfterHoursData(LateData):
-    """Daily bars late, and minute bars and quotes that show a price from
-    after the session."""
-
-    def session_bars(self, symbols, session, asof):
-        return {symbol: replace(bar, last=999.0)
-                for symbol, bar in super().session_bars(symbols, session, asof).items()}
-
-
-def test_a_stand_in_close_is_never_a_price_from_after_the_session(env):
-    close(env, B)
-    booked = reconcile(env, B, 17, 0, data=AfterHoursData(env.world))
-    assert booked["stand_in_closes"] == ["AAPL", "QQQ", "SPY", "XLF"]
-    previous = float(BARS["SPY"]["close"].loc[pd.Timestamp(A)])
-    assert env.store.get_state(runner.BENCHMARK_CLOSES_KEY)[B.isoformat()] == previous
-
-
 def test_an_untradable_universe_symbol_is_not_reported_as_missing_data(tmp_path):
     bars = {symbol: frame for symbol, frame in scenario_bars().items() if symbol != "JPM"}
     env = Env.build(tmp_path, bars)
@@ -1124,3 +1152,64 @@ def test_an_untradable_universe_symbol_is_not_reported_as_missing_data(tmp_path)
     assert "Market data missing" not in env.notifier.titles()
     assert "JPM" not in first["blocked_symbols"] and first["status"] == "completed"
     env.store.close()
+
+
+# --------------------------------------------------------------------------
+# Orders whose submission went unanswered
+# --------------------------------------------------------------------------
+
+def test_an_unanswered_catastrophe_exit_is_never_sent_twice(env):
+    now = env.go(B, 11, 0)
+    stressed(env)
+    broker = Ghost(env.world)
+    broker.symbols = frozenset({"AAPL"})
+    first = runner.run_monitor(now, **{**env.deps(), "broker": broker})
+    assert "bk-20251127-cat-AAPL-s" in first["catastrophe_exits"]
+    row = next(row for row in env.store.orders(B) if row["symbol"] == "AAPL")
+    assert (row["status"], row["settled_at"]) == ("intent", None)
+    assert "AAPL" in {lot.symbol for lot in env.store.open_lots()}
+    second = runner.run_monitor(env.go(B, 11, 5), **{**env.deps(), "broker": broker})
+    assert second["catastrophe_exits"] == []
+    assert [row["client_order_id"] for row in env.store.orders(B) if row["symbol"] == "AAPL"] \
+        == ["bk-20251127-cat-AAPL-s"]
+    assert "Catastrophe exit withheld" in env.notifier.titles("critical")
+    # The close run trades nothing in the symbol while the order may still arrive.
+    summary = close(env, B, broker=broker)
+    assert summary["blocked_symbols"]["AAPL"] == "unanswered_order"
+    broker.deliver()                                    # it arrives after all
+    runner.run_reconcile(env.go(B, 16, 20), **env.deps())
+    assert "AAPL" not in {lot.symbol for lot in env.store.open_lots()}
+    assert execution.reconcile_positions(env.store, env.broker) == []
+
+
+def test_a_resumed_order_that_changes_side_waits_for_the_unanswered_one(tmp_path):
+    env = Env.build(tmp_path, make_bars(SMALL_BARS))
+    now = env.go(D2, 15, 44)
+    lot = held_lot(env, "SPY", 100, price=101.0)
+    plan = plan_of(D2, [leave(lot, 102.0), enter("SPY", 150, 102.0, sleeve="index_weak_close")])
+    env.store.start_run("close", D2, config_fingerprint="f", code_version="v")
+    execution.submit_plan(plan, broker=Unanswering(env.world), store=env.store,
+                          run_id=f"close-{D2}", session=env.world.session(D2), now=now,
+                          quotes={}, execution_config=env.config.execution, notifier=env.notifier)
+    # Entries blocked on resume: the exit alone would be a sell, the other side.
+    resumed, withheld = runner._recheck_resumed_plan(plan, env.store, env.broker, D2, False,
+                                                     "paused", {}, True)
+    assert resumed.orders == ()
+    assert withheld == {lot.lot_id: "the earlier order bk-20260106-close-SPY-b for other shares "
+                                    "may still reach the broker"}
+    env.store.close()
+
+
+def test_a_pending_close_run_sends_its_summary_once(env):
+    session(env, A)
+    session(env, B)
+    broker = Ghost(env.world)
+    broker.symbols = frozenset({"XLF"})
+    env.notifier.sent.clear()
+    statuses = [close(env, C, 15, minute, broker=broker)["status"] for minute in (44, 45)]
+    assert statuses == ["pending", "pending"]
+    assert f"Close run {C}" not in env.notifier.titles()
+    assert env.notifier.titles("critical").count("Exit not sent") == 1
+    broker.deliver()
+    assert close(env, C, 15, 46, broker=broker)["status"] == "completed"
+    assert env.notifier.titles().count(f"Close run {C}") == 1

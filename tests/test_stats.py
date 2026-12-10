@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import math
 
 import numpy as np
@@ -188,21 +187,3 @@ def test_lord_never_spends_more_than_its_wealth():
     assert found > 2
     assert sum(busy.levels) <= 0.025 + 0.025 + 0.05 * (found - 1)
     assert max(busy.levels) <= 0.05
-
-
-def test_lord_json_round_trip_and_tamper_check():
-    state = LordPlusPlus()
-    for p_value in (0.2, 0.0005, 0.04, 0.001, 0.6):
-        state.record(p_value)
-    text = state.to_json()
-    restored = LordPlusPlus.from_json(text)
-    assert restored.p_values == state.p_values
-    assert restored.rejections == state.rejections
-    assert restored.next_level() == state.next_level()
-    assert restored.to_json() == text
-    raw = json.loads(text)
-    raw["rejections"][0] = True                     # claim a discovery that never happened
-    with pytest.raises(ValueError):
-        LordPlusPlus.from_json(json.dumps(raw))
-    with pytest.raises(ValueError):
-        LordPlusPlus.from_json(json.dumps({"method": "something_else"}))

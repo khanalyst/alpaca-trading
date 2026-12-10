@@ -106,7 +106,6 @@ def test_build_sleeves_returns_enabled_sleeves_in_config_order():
     ("dip_buy", Side.LONG, {k: v for k, v in DIP.items() if k != "rsi_below"}, "rsi_below"),
     ("rally_fade", Side.SHORT, DIP, "rsi_above"),
     ("weak_close", Side.LONG, {"ibs_below": 0.2}, "max_hold_days"),
-    ("strong_close_fade", Side.SHORT, {"ibs_above": 0.8, "max_hold_days": 1}, "trend_sma"),
     ("xs_reversal", Side.LONG, {"lookback_days": 5, "names_per_side": 2}, "sector_neutral"),
     ("dip_buy", Side.LONG, {**DIP, "typo": 1}, "unknown param(s) typo"),
     ("dip_buy", Side.LONG, {**DIP, "rsi_period": 2.5}, "rsi_period"),
@@ -116,8 +115,6 @@ def test_build_sleeves_returns_enabled_sleeves_in_config_order():
     ("dip_buy", Side.LONG, {**DIP, "max_hold_days": float("inf")}, "max_hold_days must be a fin"),
     ("dip_buy", Side.LONG, {**DIP, "rsi_below": float("nan")}, "rsi_below must be a finite"),
     ("weak_close", Side.LONG, {"ibs_below": 1.2, "max_hold_days": 1}, "ibs_below"),
-    ("strong_close_fade", Side.SHORT,
-     {"ibs_above": 0.8, "max_hold_days": 1, "trend_sma": 0}, "trend_sma"),
     ("dip_buy", Side.SHORT, DIP, "side long"),
     ("rally_fade", Side.LONG, FADE, "side short"),
     ("xs_reversal", Side.SHORT,
@@ -315,11 +312,10 @@ def test_holding_days_count_bars_not_calendar_days():
 
 
 # --------------------------------------------------------------------------
-# weak_close and strong_close_fade
+# weak_close
 # --------------------------------------------------------------------------
 
 WEAK = {"ibs_below": 0.25, "max_hold_days": 2}
-STRONG = {"ibs_above": 0.75, "trend_sma": 5, "max_hold_days": 2}
 IBS_FILTERS = UniverseFilters(min_price=10.0, min_history_bars=5)
 
 
@@ -365,29 +361,7 @@ def test_weak_close_trend_filter_applies_only_when_trend_sma_is_positive():
     assert entry.signal["trend_sma"] == pytest.approx((100.2 * 4 + 100.9) / 5)
 
 
-@pytest.mark.parametrize("last_close, trend_ok, expected_strength", [
-    (103.5, True, 0.125),    # IBS 0.875 with the close below the 5-day average
-    (103.5, False, None),    # same bar in an uptrend
-    (103.0, True, None),     # IBS exactly 0.75
-])
-def test_strong_close_fade_entry(last_close, trend_ok, expected_strength):
-    # The earlier closes sit at 103.8 (below-trend case) or 102 (above-trend case).
-    earlier = [103.8] * 8 if trend_ok else [102.0] * 8
-    out = run(make("strong_close_fade", STRONG, side=Side.SHORT, filters=IBS_FILTERS),
-              {"SPY": ibs_frame(earlier[:-1] + [earlier[-1], last_close])})
-    if expected_strength is None:
-        assert out.entries == ()
-        return
-    (entry,) = out.entries
-    assert (entry.side, entry.reason) == (Side.SHORT, "ibs_above_0.75")
-    assert entry.strength == pytest.approx(expected_strength)
-
-
 def test_ibs_setup_that_fails_a_gate_becomes_a_skip():
-    sleeve = make("strong_close_fade", STRONG, side=Side.SHORT, filters=IBS_FILTERS)
-    bars = {"SPY": ibs_frame([103.8] * 8 + [103.5])}
-    out = run(sleeve, bars, {"SPY": instrument(shortable=False)})
-    assert [(skip.side, skip.reason) for skip in out.skips] == [(Side.SHORT, "not_shortable")]
     weak = make("weak_close", WEAK, filters=UniverseFilters(min_history_bars=50))
     out = run(weak, {"SPY": ibs_frame(QUIET + [100.5])})
     assert [skip.reason for skip in out.skips] == ["short_history"]
@@ -426,17 +400,6 @@ def test_rolling_time_exit(max_hold, after, exit_day):
             assert exit_.signal["holding_days"] == step
         else:
             assert out.exits == (), f"unexpected exit on day {step}"
-
-
-def test_rolling_time_exit_for_the_short_side():
-    sleeve = make("strong_close_fade", {**STRONG, "max_hold_days": 1}, side=Side.SHORT,
-                  filters=IBS_FILTERS)
-    closes = [103.8] * 8 + [103.5, 103.5, 102.0]      # signal, repeat signal, quiet
-    full = ibs_frame(closes)
-    held = lot("SPY", Side.SHORT, day(full, 8))
-    assert run(sleeve, {"SPY": full.iloc[:10]}, lots=[held]).exits == ()
-    (exit_,) = run(sleeve, {"SPY": full}, lots=[held]).exits
-    assert exit_.reason == "time_exit"
 
 
 def test_signals_before_the_entry_do_not_shorten_or_extend_the_hold():
@@ -641,8 +604,6 @@ def all_sleeves():
              filters=filters),
         make("weak_close", {"ibs_below": 0.3, "max_hold_days": 2, "trend_sma": 20},
              groups=stock, filters=filters),
-        make("strong_close_fade", {"ibs_above": 0.7, "trend_sma": 20, "max_hold_days": 2},
-             side=Side.SHORT, groups=stock, filters=filters),
         make("xs_reversal", {**XS, "sector_neutral": 1}, groups=stock, filters=filters),
     ]
 

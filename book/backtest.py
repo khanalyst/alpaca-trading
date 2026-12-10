@@ -47,11 +47,15 @@ class BacktestResult:
 
 def run_backtest(config: Config, bars: Mapping[str, pd.DataFrame], *, start: date, end: date,
                  initial_equity: float = 100_000.0, cost_multiplier: float = 1.0,
-                 instruments: Mapping[str, Instrument] | None = None) -> BacktestResult:
+                 instruments: Mapping[str, Instrument] | None = None,
+                 one_way_costs: Mapping[str, float] | None = None) -> BacktestResult:
     """Simulate the book over the benchmark's sessions in [start, end].
 
-    Orders fill at the session close, worsened by the configured one-way cost
-    of the instrument's group times ``cost_multiplier``; shares crossed
+    Orders fill at the session close, worsened by a one-way cost times
+    ``cost_multiplier``: the configured cost of the instrument's group, or,
+    with ``one_way_costs`` (basis points by symbol and by group name, as
+    ``costs.cost_model`` measures them from the journal), the symbol's
+    measured cost, else its group's, else the configured one; shares crossed
     between sleeves change hands at the close itself.  A symbol without a bar
     on a session keeps its last price for valuation and does not trade.
     Bars before ``start`` are used as indicator history only.
@@ -72,6 +76,7 @@ def run_backtest(config: Config, bars: Mapping[str, pd.DataFrame], *, start: dat
                            for symbol in symbols}, index=sessions).to_numpy(dtype=float)
     one_way_cost = {Group.INDEX_ETF: config.costs.index_etf, Group.SECTOR_ETF:
                     config.costs.sector_etf, Group.STOCK: config.costs.stock}
+    measured = dict(one_way_costs or {})
 
     cash = float(initial_equity)
     lots: dict[str, Lot] = {}
@@ -108,7 +113,9 @@ def run_backtest(config: Config, bars: Mapping[str, pd.DataFrame], *, start: dat
                 raise RuntimeError(f"{order.symbol} has no bar on {day} and cannot trade")
             close = today[order.symbol]
             sign = 1 if order.side == "buy" else -1
-            cost = one_way_cost[instruments[order.symbol].group] * cost_multiplier / 1e4
+            group = instruments[order.symbol].group
+            bps = measured.get(order.symbol, measured.get(group.value, one_way_cost[group]))
+            cost = bps * cost_multiplier / 1e4
             fill = close * (1 + sign * cost)
             cash -= sign * order.qty * fill
             allocations.extend(allocate_fill(order, order.qty, fill, close))

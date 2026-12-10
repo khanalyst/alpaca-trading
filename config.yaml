@@ -138,8 +138,20 @@ evaluation:
 
 llm:
   enabled: false
-  provider: anthropic
+  provider: anthropic                # anthropic or openai
   model: claude-opus-5-5
+  max_output_tokens: 2000            # cap on each reply
+  timeout_seconds: 60                # per model call
+  daily_token_budget: 400000         # input plus output tokens a day; calls past it are refused
+  daily_cost_budget_usd: 5.0         # spend a day at the prices below; calls past it are refused
+  input_usd_per_mtok: 4.0            # list price of the model above, per million input tokens
+  output_usd_per_mtok: 20.0          # and per million output tokens
+  digest: true                       # tier 1: model summary in the daily digest
+  trade_review: true                 # tier 1: review of closed trades
+  log_triage: true                   # tier 1: triage of the session's warnings
+  event_risk_observe: true           # tier 2: event-risk verdicts, observe only
+  hypothesis_proposals: false        # tier 3: `hypotheses propose`, on demand only
+  news_items_per_symbol: 5           # news items per symbol in the decision packet
 
 paths:
   runtime_dir: runtime

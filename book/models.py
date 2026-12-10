@@ -52,7 +52,9 @@ class Group(str, Enum):
 
 
 class SleeveStatus(str, Enum):
-    """Evidence status of a sleeve.  Probationary sleeves trade at reduced size."""
+    """Evidence status of a sleeve: a label recorded in the decision packet.
+    Only DISABLED changes behaviour (the sleeve does not run); size comes
+    from the sleeve's ``size_multiplier`` alone, whatever the status."""
 
     CORE = "core"
     PROBATIONARY = "probationary"

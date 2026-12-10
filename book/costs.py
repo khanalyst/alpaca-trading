@@ -3,7 +3,8 @@
 The backtest assumes every order fills at the official close, worsened by a
 fixed one-way cost per instrument group (``config.costs``).  This module
 measures what the fills actually cost against that same yardstick, so the
-assumption can be checked and, once there are enough fills, replaced.
+assumption can be checked and, once there are enough fills, replaced:
+``cost_model`` feeds ``backtest --measured-costs``.
 """
 
 from __future__ import annotations

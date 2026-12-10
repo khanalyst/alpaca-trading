@@ -10,6 +10,7 @@ __pycache__/
 *.pyc
 .pytest_cache/
 .DS_Store
+
+# A local virtual environment for running without Docker (README, Getting started).
 .venv/
 venv/
-.claude/worktrees/

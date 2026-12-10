@@ -9,7 +9,6 @@ standard errors, and the resampling tests move whole clusters or blocks.
 
 from __future__ import annotations
 
-import json
 import math
 from typing import Any, Sequence
 
@@ -146,26 +145,3 @@ class LordPlusPlus:
         self.levels.append(level)
         self.rejections.append(rejected)
         return rejected
-
-    def to_json(self) -> str:
-        return json.dumps({"method": "lord_plus_plus", "alpha": self.alpha,
-                           "initial_wealth": self.initial_wealth, "p_values": self.p_values,
-                           "levels": self.levels, "rejections": self.rejections})
-
-    @classmethod
-    def from_json(cls, text: str) -> "LordPlusPlus":
-        """Rebuild the state by replaying the stored p-values.
-
-        The levels and decisions are recomputed, and a stored record that does
-        not match them is refused: an edited history cannot buy extra budget.
-        """
-        raw = json.loads(text)
-        if raw.get("method") != "lord_plus_plus":
-            raise ValueError("not a LORD++ record")
-        state = cls(alpha=float(raw["alpha"]))
-        for p_value in raw["p_values"]:
-            state.record(p_value)
-        if state.rejections != list(raw["rejections"]) or not np.allclose(
-                state.levels, raw["levels"], rtol=1e-9, atol=0.0):
-            raise ValueError("stored LORD++ history does not replay to the same decisions")
-        return state

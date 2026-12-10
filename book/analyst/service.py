@@ -301,14 +301,23 @@ def recent_sessions(outbox_dir: Path, now: datetime) -> list[str]:
 
 
 def overlooked_sessions(paths: AnalystPaths, now: datetime) -> list[str]:
-    """Outbox sessions older than the window for which no job has ever run.
-    The loop will not pick these up, so the operator has to be told."""
+    """Outbox sessions older than the window that the loop will not pick up,
+    so the operator has to be told: those for which no job has ever run, and
+    those whose close packet has no close job yet (the trader's catch-up can
+    write it days after the decision packet was processed)."""
     older = _outbox_sessions(paths.outbox_dir, now)[0]
     if not older:
         return []
     with closing(_state_db(paths)) as db:
-        seen = {row[0] for row in db.execute("SELECT DISTINCT session_date FROM job_runs")}
-    return [session for session in older if session not in seen]
+        seen = set(db.execute("SELECT job, session_date FROM job_runs").fetchall())
+    close_jobs = [job for job, kind in _PACKET_KIND.items() if kind == "close"]
+
+    def missed(session: str) -> bool:
+        if not any(day == session for _, day in seen):
+            return True
+        return (paths.outbox_dir / session / "close.json").exists() and not any(
+            (job, session) in seen for job in close_jobs)
+    return [session for session in older if missed(session)]
 
 
 def serve(*, paths: AnalystPaths, llm: LLMConfig, gateway: LLMGateway | None, notifier: Notifier,

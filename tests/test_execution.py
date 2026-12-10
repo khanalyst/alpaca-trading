@@ -17,10 +17,10 @@ import pandas as pd
 import pytest
 
 from book import execution
-from book.alpaca import BrokerRejected, BrokerUnavailable
+from book.alpaca import BrokerRejected, BrokerUnavailable, NotSent
 from book.config import Config, ExecutionConfig, from_mapping
-from book.models import (NEW_YORK, Action, BookPlan, Decision, Exposure, Group, Instrument, Lot,
-                         OrderIntent, Quote, SessionDay, Side)
+from book.models import (NEW_YORK, Action, BookPlan, BrokerOrder, Decision, Exposure, Group,
+                         Instrument, Lot, OrderIntent, Quote, SessionDay, Side)
 from book.sim import SimBroker, SimMarketData, SimWorld
 from book.store import Store
 
@@ -820,3 +820,123 @@ def test_an_unreadable_clock_inside_the_window_still_sends_cls_and_warns(env):
                     broker=NoClock(env.world))
     assert [(o.type, o.time_in_force) for o in env.world.orders.values()] == [("market", "cls")]
     assert result.accepted and env.notifier.titles("warning") == ["Broker clock unreadable"]
+
+
+# --------------------------------------------------------------------------
+# Submissions that went unanswered, and those never posted
+# --------------------------------------------------------------------------
+
+class Ghost(SimBroker):
+    """Base-id submissions get no answer and are lost in transit for now;
+    ``deliver`` lets the broker process them after all.  ``symbols`` limits
+    the loss to those symbols."""
+
+    symbols: frozenset[str] | None = None
+
+    def submit(self, request):
+        if not request.client_order_id.rsplit("-", 1)[-1].startswith("r") and (
+                self.symbols is None or request.symbol in self.symbols):
+            self.lost = [*getattr(self, "lost", []), request]
+            raise BrokerUnavailable("read timed out")
+        return super().submit(request)
+
+    def deliver(self) -> None:
+        world = self.world
+        for request in self.lost:
+            order = BrokerOrder(request.client_order_id, "late-1", request.symbol, request.side,
+                                request.qty, request.type, request.time_in_force, "accepted",
+                                submitted_at=world.now)
+            world.orders[order.client_order_id] = order
+            if request.time_in_force == "day":
+                bar = world.provisional(request.symbol, world.current_session(), world.now)
+                world._take(order, bar.bid if request.side == "sell" else bar.ask)
+
+
+def test_an_unanswered_cls_exit_is_never_replaced_or_settled_after_the_cutoff(env):
+    now = env.go(D1, 15, 44)
+    lot = held_lot(env, "XLF", 50)
+    plan, broker = plan_of(D1, [leave(lot, 40.0)]), Ghost(env.world)
+    assert submit(env, plan, now, broker=broker).unknown == (
+        "bk-20260105-close-XLF-s",)
+    # A later pass after the cls cutoff: the order may still reach the broker,
+    # so no -r1 limit order goes out and the intent is not retired.
+    later = submit(env, plan, env.go(D1, 15, 52), broker=broker)
+    assert later.unknown == ("bk-20260105-close-XLF-s",) and not later.moc_fallback
+    rows = env.store.orders(D1)
+    assert [(row["client_order_id"], row["status"], row["settled_at"]) for row in rows] == [
+        ("bk-20260105-close-XLF-s", "intent", None)]
+    assert env.world.orders == {}
+    broker.deliver()                                    # the first POST arrives after all
+    done = settle(env, D1, env.go(D1, 16, 20))
+    assert [item.lot_id for item in done.closed] == [lot.lot_id] and not done.problems
+    assert execution.reconcile_positions(env.store, env.broker) == []
+
+
+def test_an_unanswered_cls_order_netted_again_is_not_replaced(env):
+    now = env.go(D2, 15, 44)
+    lot = held_lot(env, "SPY", 100, price=101.0)
+    broker = Ghost(env.world)
+    plan = plan_of(D2, [leave(lot, 102.0), enter("SPY", 30, 102.0, sleeve="index_weak_close")])
+    submit(env, plan, now, broker=broker)
+    result = submit(env, plan_of(D2, [leave(lot, 102.0)]), env.go(D2, 15, 45), broker=broker)
+    assert result.unknown == ("bk-20260106-close-SPY-s",)
+    assert [row["client_order_id"] for row in env.store.orders(D2)] == ["bk-20260106-close-SPY-s"]
+
+
+def test_a_pending_pass_journals_and_alerts_only_what_it_learned(env):
+    env.go(D1, 15, 44)
+    xlf = held_lot(env, "XLF", 50)
+    qqq = held_lot(env, "QQQ", 10, Side.SHORT, price=50.0)
+    plan = plan_of(D1, [leave(xlf, 40.0)], [leave(qqq, 50.0)])
+    broker = Ghost(env.world)
+    broker.symbols = frozenset({"XLF"})
+    env.world.reject_next("QQQ", "insufficient buying power")
+    for minute in (44, 45, 46):
+        result = submit(env, plan, env.go(D1, 15, minute), broker=broker)
+        assert result.rejected == (("bk-20260105-close-QQQ-b", "insufficient buying power"),)
+        assert result.unknown == ("bk-20260105-close-XLF-s",)
+    kinds = [row["kind"] for row in env.store.events(min_level="warning")]
+    assert kinds.count("order_rejected") == 1 and kinds.count("exit_not_sent") == 1
+    assert env.notifier.titles() == ["2 order(s) rejected or unanswered", "Exit not sent"]
+
+
+class ClockDown(SimBroker):
+    """The adapter's own clock check fails before it posts anything."""
+
+    def submit(self, request):
+        raise NotSent("not sent: the broker clock could not be read (timed out)")
+
+
+def test_a_submission_that_never_posted_leaves_the_id_clean_for_the_next_pass(env):
+    now = env.go(D1, 15, 44)
+    lot = held_lot(env, "XLF", 50)
+    plan = plan_of(D1, [leave(lot, 40.0)])
+    first = submit(env, plan, now, broker=ClockDown(env.world))
+    assert first.unknown == ("bk-20260105-close-XLF-s",)
+    assert not execution.unknown_outcome(env.store, "bk-20260105-close-XLF-s")
+    # After the cutoff the clean intent may be replaced by its limit order.
+    later = submit(env, plan, env.go(D1, 15, 52))
+    assert later.order_ids == {"XLF": "bk-20260105-close-XLF-s-r1"} and later.moc_fallback
+
+
+def test_an_unanswered_catastrophe_exit_stays_pending_and_blocks_a_second_exit(env):
+    now = env.go(D1, 11, 0)
+    lot = held_lot(env, "AAPL", 10, sleeve="stock_dip_buy", price=200.0)
+    broker = Ghost(env.world)
+    env.store.start_run("monitor", D1, config_fingerprint="f", code_version="v")
+    sent = execution.submit_exits([lot], kind=execution.CAT_KIND, reason="catastrophe_exit",
+                                  broker=broker, store=env.store, run_id=f"monitor-{D1}", now=now,
+                                  session=env.world.session(D1), prices={"AAPL": 150.0})
+    assert sent[0][:2] == ("bk-20260105-cat-AAPL-s", "unknown")
+    done = settle(env, D1, now, only_kinds=execution.INTRADAY_KINDS)
+    assert done.pending == ("bk-20260105-cat-AAPL-s",) and not done.settled
+    again = execution.submit_exits([lot], kind=execution.CAT_KIND, reason="catastrophe_exit",
+                                   broker=broker, store=env.store, run_id=f"monitor-{D1}",
+                                   now=env.go(D1, 11, 5), session=env.world.session(D1),
+                                   prices={"AAPL": 150.0})
+    assert again[0][:2] == ("bk-20260105-cat-AAPL-s", "not_sent")
+    assert "may still reach the broker" in again[0][2]
+    broker.deliver()
+    booked = settle(env, D1, env.go(D1, 11, 10), only_kinds=execution.INTRADAY_KINDS)
+    assert [item.lot_id for item in booked.closed] == [lot.lot_id]
+    assert env.world.positions.get("AAPL", 0) == 0 and env.store.open_lots() == []

@@ -591,3 +591,17 @@ def test_a_decision_packet_arriving_after_the_digest_rebuilds_it_once(tmp_path):
     assert "no decision packet was found" not in second
     _process(paths, None, notifier, llm=llm)                 # nothing new: no third digest
     assert [title for _, title, _, _ in notifier.sent].count(f"Book digest {SESSION}") == 2
+
+
+def test_a_close_packet_written_after_the_window_is_reported_as_overlooked(tmp_path):
+    # The trader's catch-up can write close.json days after the loop ran the
+    # event-risk job on that session's decision packet.
+    paths = _paths(tmp_path)
+    (paths.outbox_dir / "2026-11-01").mkdir(parents=True)
+    (paths.outbox_dir / "2026-11-01" / "decision.json").write_text("{}")
+    service._record(paths, "event_risk", "2026-11-01", "done", "sha", "", NOW)
+    assert overlooked_sessions(paths, NOW) == []
+    (paths.outbox_dir / "2026-11-01" / "close.json").write_text("{}")
+    assert overlooked_sessions(paths, NOW) == ["2026-11-01"]
+    service._record(paths, "digest", "2026-11-01", "done", "sha", "", NOW)
+    assert overlooked_sessions(paths, NOW) == []

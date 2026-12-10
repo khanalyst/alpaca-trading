@@ -558,6 +558,19 @@ def test_study_difference_and_clustered_t_match_a_hand_computation(tmp_path):
     assert study["t_stat"] == pytest.approx(-10.2996, abs=1e-4)
 
 
+def test_study_leaves_out_trades_the_model_never_saw(tmp_path):
+    db, outbox = tmp_path / "analyst.sqlite3", tmp_path / "outbox"
+    store_verdicts(db, [_verdict(1, True), _verdict(2, False), _verdict(3, False, "no_data")])
+    close = close_packet()
+    close["closed_lots"] = [closed_lot(f"lot-{n}", "s", f"T{n}", "long", "2026-03-02", 10.0, 10.0)
+                            for n in (1, 2, 3)]
+    atomic_write_json(outbox / SESSION / "close.json", close)
+    study = event_risk_study(db, outbox)
+    assert (study["vetoed"], study["not_vetoed"], study["closed_trades_joined"]) == (1, 1, 2)
+    assert study["closed_trades_without_news"] == 1 and study["veto_rate"] == pytest.approx(0.5)
+    assert "Closed trades without news, which the model never saw" in study["report"]
+
+
 def test_study_with_no_data_at_all(tmp_path):
     study = event_risk_study(tmp_path / "analyst.sqlite3", tmp_path / "outbox")
     assert study["verdicts"] == 0 and study["veto_rate"] is None and study["t_stat"] is None

@@ -115,13 +115,14 @@ def test_fidelity_scorecard_on_a_clean_replay(journal):
     overall = card["slippage"]["all"]["slippage_bps_vs_close"]
     assert overall["n"] == len(in_window) and overall["median"] == pytest.approx(0.0, abs=1e-9)
     assert card["sessions_with_unreconciled_positions"] == [] and card["alerts"]["critical"] == 0
-    assert card["criteria"] == {"every_scheduled_run_completed": True,
+    assert card["criteria"] == {"review_window_complete": True,
+                                "every_scheduled_run_completed": True,
                                 "no_unreconciled_position_at_any_close": True,
                                 "median_cost_within_2x_assumption": True,
                                 "rejected_orders_below_2pct": True}
     assert card["passed"] is True
     text = report.render(card)
-    assert text.count("- PASS:") == 4 and "Overall: PASS." in text
+    assert text.count("- PASS:") == 5 and "Overall: PASS." in text
     assert "| market/cls |" in text and "## Slippage in basis points" in text
 
 
@@ -151,12 +152,15 @@ def test_fidelity_fails_on_missed_runs_breaks_rejections_and_costs(tmp_path):
     assert card["sessions_with_unreconciled_positions"] == [d.isoformat()]
     assert card["orders_by_type"]["market/cls"]["rejected"] == 1
     assert card["reject_rate"] > 0.02
-    assert card["criteria"] == {"every_scheduled_run_completed": False,
+    assert card["criteria"] == {"review_window_complete": False,
+                                "every_scheduled_run_completed": False,
                                 "no_unreconciled_position_at_any_close": False,
                                 "median_cost_within_2x_assumption": False,
                                 "rejected_orders_below_2pct": False}
     assert card["passed"] is False and card["alerts"]["critical"] >= 1
     assert report.render(card).count("- FAIL:") == 4
+    assert "- NOT YET: review window complete" in report.render(card)
+    assert "Overall: NOT PASSED." in report.render(card)
     env.store.close()
 
 
@@ -361,3 +365,33 @@ def test_returns_are_not_taken_across_a_session_without_a_close_mark(tmp_path):
     assert result["equity_curve"]["sessions_without_mark"] == 1
     assert f"Sessions without a close mark: 1 ({b.isoformat()})" in result["markdown"]
     env.store.close()
+
+
+def test_returns_before_the_evaluation_start_never_count(tmp_path):
+    # Close marks recorded while no close run had completed (a killed book)
+    # are not the book's results: neither the verdict nor performance uses them.
+    config = make_config(tmp_path)
+    with Store(tmp_path / "rt") as store:
+        store.set_state(report.EVALUATION_START_KEY, "2026-07-01")
+        equity = {"2026-06-29": 100_000.0, "2026-06-30": 100_000.0, "2026-07-01": 100_000.0,
+                  "2026-07-02": 100_900.0, "2026-07-06": 101_600.0}
+        for day, value in equity.items():
+            store.record_equity(datetime(2026, 7, 7, tzinfo=UTC), date.fromisoformat(day),
+                                "close", AccountSnapshot(value, value, value, value),
+                                Exposure(0.0, 0.0))
+        store.set_state(report.BENCHMARK_CLOSES_KEY, {
+            "2026-06-29": 600.0, "2026-06-30": 601.0, "2026-07-01": 600.5, "2026-07-02": 602.0,
+            "2026-07-06": 603.0})
+        assert list(report._returns(store).index) == ["2026-07-02", "2026-07-06"]
+        curve = report.performance(store, config)["equity_curve"]
+        assert curve["sessions"] == 3
+
+
+def test_fidelity_is_not_yet_due_before_the_review_window_is_full(journal):
+    config, store, sessions = journal
+    card = report.fidelity(store, config, sessions[:4])
+    assert card["sessions_expected"] == 4 and card["passed"] is False
+    assert card["criteria"]["review_window_complete"] is False
+    assert all(value for name, value in card["criteria"].items()
+               if name != "review_window_complete")
+    assert "Overall: NOT YET DUE (4 of 20 sessions so far)." in card["markdown"]

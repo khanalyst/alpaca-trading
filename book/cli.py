@@ -24,6 +24,7 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
+from . import costs as cost_model
 from . import execution, report, risk, runner
 from .alerts import NullNotifier, build_notifier
 from .alpaca import (BrokerError, BrokerRejected, CredentialsError, PaperLockError, connect,
@@ -623,12 +624,24 @@ def _plain(value: Any) -> Any:
     return to_jsonable(value)
 
 
+def _measured_costs(config: Config, env: Mapping[str, str], path: str) -> dict[str, float]:
+    """The cost model measured from the journal (``report costs``), read only."""
+    journal = runtime_dir(config, env, path) / "journal.sqlite3"
+    if not journal.exists():
+        raise Failure(f"--measured-costs needs a journal; there is none at {journal}")
+    with Store(journal.parent) as store:
+        return cost_model.cost_model(store, config)
+
+
 def backtest(args: argparse.Namespace, config: Config, env: Mapping[str, str]) -> int:
     bars = _public_bars(args, config, env)
+    costs = (_measured_costs(config, env, _config_path(args, env)) if args.measured_costs
+             else None)
     result = run_backtest(config, bars, start=args.start, end=args.end,
-                          cost_multiplier=args.cost_multiplier)
+                          cost_multiplier=args.cost_multiplier, one_way_costs=costs)
     summary = summarise(result, bars[config.evaluation.benchmark]["close"])
-    print(json.dumps(_plain({**summary, "cost_multiplier": args.cost_multiplier}), indent=2))
+    print(json.dumps(_plain({**summary, "cost_multiplier": args.cost_multiplier,
+                             "measured_costs": costs}), indent=2))
     return 0
 
 
@@ -719,6 +732,9 @@ def build_parser() -> argparse.ArgumentParser:
                          "<runtime>/cache); missing symbols are downloaded")
         if name == "backtest":
             sub.add_argument("--cost-multiplier", type=float, default=1.0)
+            sub.add_argument("--measured-costs", action="store_true",
+                             help="use the one-way costs measured from the journal's fills "
+                             "(report costs) in place of config.costs")
         else:
             sub.add_argument("--store-dir", help="journal directory of the replay (default: "
                              "<runtime>/replay/<start>_<end>)")

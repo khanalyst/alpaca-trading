@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import copy
+from dataclasses import fields
 from pathlib import Path
 
 import pytest
 import yaml
 
-from book.config import (Config, ConfigError, SLEEVE_KINDS, from_mapping, load_config,
-                         runtime_dir)
+from book.config import (Config, ConfigError, LLMConfig, SLEEVE_KINDS, from_mapping,
+                         load_config, runtime_dir)
 from book.models import Group, Side, SleeveStatus
 from book.sleeves import build_sleeves
 
@@ -58,6 +59,9 @@ def test_repository_config_loads_and_builds_its_sleeves():
     assert {item.name for item in config.sleeves if not item.enabled} == {
         "stock_rally_fade", "stock_xs_reversal"}
     assert config.llm.enabled is False
+    # The analyst's budget, prices and switches are written out, not hidden defaults.
+    written = yaml.safe_load((REPO / "config.yaml").read_text(encoding="utf-8"))["llm"]
+    assert set(written) == {item.name for item in fields(LLMConfig)}
 
 
 def test_an_almost_empty_mapping_gets_the_documented_defaults():

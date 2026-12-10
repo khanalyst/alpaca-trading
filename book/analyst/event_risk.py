@@ -232,20 +232,24 @@ def _lot_outcome(pieces: Sequence[Mapping[str, Any]]) -> tuple[float, str, bool]
 
 def event_risk_study(analyst_db: Path | str, outbox_dir: Path | str) -> dict[str, Any]:
     """Compare closed trades the model would have vetoed with those it would
-    not.  The difference is vetoed minus non-vetoed mean bps (``excess_bps``,
-    falling back to ``pnl_bps``); its t statistic is cluster-robust by ISO
-    week of entry, computed from the influence values of the difference."""
+    not.  Only model verdicts ("ok") are joined: a trade without news never
+    reached the model, so it is counted on its own line and kept out of the
+    comparison and the veto rate.  The difference is vetoed minus non-vetoed
+    mean bps (``excess_bps``, falling back to ``pnl_bps``); its t statistic is
+    cluster-robust by ISO week of entry, computed from the influence values of
+    the difference."""
     from ..stats import cluster_t        # only the study needs the statistics module
 
     verdicts = load_verdicts(analyst_db)
     lots = _closed_lots(Path(outbox_dir))
     by_status: dict[str, int] = {}
     groups: dict[bool, list[tuple[float, str]]] = {True: [], False: []}
-    fallbacks = 0
+    fallbacks = no_news = 0
     for verdict in verdicts:
         by_status[verdict.status] = by_status.get(verdict.status, 0) + 1
         outcome = _lot_outcome(lots[verdict.lot_id]) if verdict.lot_id in lots else None
-        if verdict.would_veto is None or outcome is None:
+        if outcome is None or verdict.status != "ok" or verdict.would_veto is None:
+            no_news += outcome is not None and verdict.status == "no_data"
             continue
         groups[verdict.would_veto].append(outcome[:2])
         fallbacks += outcome[2]
@@ -265,6 +269,7 @@ def event_risk_study(analyst_db: Path | str, outbox_dir: Path | str) -> dict[str
     eligible = bool(len(vetoed) >= 30 and veto_rate <= 0.25 and t_stat is not None and t_stat <= -2)
     result = {
         "verdicts": len(verdicts), "verdicts_by_status": by_status, "closed_trades_joined": total,
+        "closed_trades_without_news": no_news,
         "vetoed": len(vetoed), "not_vetoed": len(passed), "veto_rate": veto_rate,
         "mean_bps_vetoed": mean_vetoed, "mean_bps_not_vetoed": mean_passed,
         "difference_bps": difference, "t_stat": t_stat, "weeks": clusters,
@@ -281,8 +286,10 @@ def _study_report(r: Mapping[str, Any]) -> str:
     return "\n".join([
         "Event-risk observe-only study",
         f"Verdicts recorded: {r['verdicts']} {dict(sorted(r['verdicts_by_status'].items()))}.",
-        f"Closed trades with a usable verdict: {r['closed_trades_joined']} "
-        f"({r['vetoed']} would-veto, {r['not_vetoed']} not; veto rate {show(r['veto_rate'], '{:.1%}')}).",
+        f"Closed trades with a model verdict: {r['closed_trades_joined']} "
+        f"({r['vetoed']} would-veto, {r['not_vetoed']} not; veto rate {show(r['veto_rate'], '{:.1%}')}). "
+        f"Closed trades without news, which the model never saw and the study leaves out: "
+        f"{r['closed_trades_without_news']}.",
         f"Mean result: would-veto {show(r['mean_bps_vetoed'], '{:+.1f} bps')}, "
         f"not vetoed {show(r['mean_bps_not_vetoed'], '{:+.1f} bps')}; difference "
         f"{show(r['difference_bps'], '{:+.1f} bps')}, t {show(r['t_stat'], '{:+.2f}')} "

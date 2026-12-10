@@ -181,7 +181,7 @@ Without Docker: `pip install -r requirements.lock.txt`, export `ALPACA_SECRETS_F
 | `flatten --confirm PAPER [--timeout SEC]` | Close every lot with market orders (pauses first); skips symbols with a working order or a position that does not reconcile |
 | `adopt --symbol S [--confirm PAPER]` | Show a symbol that does not reconcile; with `--confirm`, close its journal lots without trading |
 | `alert-test` | Test every alert channel |
-| `backtest --start D --end D [--cost-multiplier X] [--cache-dir DIR]` | Back-test the configured book on public daily data (cache: `<runtime>/cache`) |
+| `backtest --start D --end D [--cost-multiplier X] [--measured-costs] [--cache-dir DIR]` | Back-test the configured book on public daily data (cache: `<runtime>/cache`); `--measured-costs` uses the one-way costs measured from the journal's fills (`report costs`) in place of the assumptions |
 | `replay --start D --end D [--cache-dir DIR] [--store-dir DIR]` | Run the live cycles over history in the simulator (journal: `<runtime>/replay/<start>_<end>`) |
 | `report fidelity\|performance\|evaluate\|costs [--out F]` | Reports from the journal; all four work without broker keys (fidelity then uses the sessions the journal knows) |
 
@@ -189,9 +189,9 @@ Analyst: `python -m book.analyst serve | run --date D [--job J] [--force] | veri
 
 ## How the book is scored
 
-1. **Execution fidelity, after 20 sessions** (`report fidelity`): every scheduled run completed, no unreconciled position at any close, median realised cost within twice the assumption, fewer than 2% of orders rejected, and slippage against both the decision price and the official close.
-2. **Performance, once at 6 months and once at 12 months** (`report evaluate`): a one-sided test of annualised alpha over SPY (Newey-West), at 1% and 4% significance. The start date is fixed at the first completed close run. The command refuses before the due date, waits until a session on or after the due date is reconciled, and then computes each verdict exactly once. A horizon with fewer than 60 paired daily returns is stored as INCONCLUSIVE, never as a pass.
-3. **Costs** (`report costs`): measured one-way cost per symbol and group against the assumptions in `config.yaml`.
+1. **Execution fidelity, after 20 sessions** (`report fidelity`, NOT YET DUE before then): every scheduled run completed, no unreconciled position at any close, median realised cost within twice the assumption, fewer than 2% of orders rejected, and slippage against both the decision price and the official close.
+2. **Performance, once at 6 months and once at 12 months** (`report evaluate`): a one-sided test of annualised alpha over SPY (Newey-West), at 1% and 4% significance. The start date is fixed at the first completed close run, and only daily returns after it count (performance uses the same rule). The command refuses before the due date, waits until a session on or after the due date is reconciled, and then computes each verdict exactly once. A horizon with fewer than 60 paired daily returns is stored as INCONCLUSIVE, never as a pass.
+3. **Costs** (`report costs`): measured one-way cost per symbol and group against the assumptions in `config.yaml`. A group or symbol with at least 20 fills gets its measured median, which `backtest --measured-costs` uses in place of the assumption.
 
 `report performance` is available at any time and prints per-sleeve results against the benchmark, with the warning that a few months cannot separate skill from luck.
 
@@ -217,6 +217,8 @@ book/              the package
   analyst/                              the model-backed analyst service
 config.yaml, universe/stocks.csv
 compose.yaml, Dockerfile, deploy/       deployment and secret templates
+requirements.txt                        direct dependencies, from which the lock is resolved
+requirements.lock.txt                   the full pinned set that the image, CI and pip install
 tests/                                  hermetic test suite
 ```
 
@@ -231,6 +233,7 @@ python -m pytest tests -q -p no:cacheprovider
 - Alpaca's paper simulator fills close orders at the quote a few seconds before the close, fills partially at random about one time in ten, and ignores dividends, borrow fees and corporate actions. A split in a held name shows up as a price jump and a warning.
 - Market-on-close support on a given account is unconfirmed until the `--cls` smoke test runs.
 - There is no earnings calendar. The event-gap filter and the observe-only analyst verdicts are the only event awareness.
+- The watchdog runs on the same host as the trader, and nothing outside the host checks either of them. If the host, Docker or the network fails, every alert goes quiet at once, so treat a missing daily close-run summary alert as a fault.
 - One trader process per account. A lock file (`<runtime>/trader.lock`) stops `serve` and a manual cycle, `flatten`, `adopt` or `paper-smoke` from working on the journal at the same moment: the second one exits with an error, and the service tries again later: the close run every minute (with one critical alert, because the window is short), the start-up catch-up every five minutes.
 - The back-test applies the minimum-price and dollar-volume filters to the prices a share actually traded at, rebuilt from the data source's split events, so a stock that split later is no longer refused on days when it traded above the floor. Dividends still scale the prices the indicators read, as intended. The rebuild trusts the source's split list, which also records some spin-offs as fractional splits, and a replay assumes today's split factor is yesterday's, so on the day a split takes effect its price floor reads the pre-split price.
 

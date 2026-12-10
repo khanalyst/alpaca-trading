@@ -48,7 +48,7 @@ log = logging.getLogger(__name__)
 
 CLOSE_RETRY = timedelta(seconds=60)            # pause before a failed close run is tried again
 RECONCILE_RETRY = timedelta(minutes=5)
-RECONCILE_GIVE_UP = timedelta(minutes=60)      # then closes are replaced by stand-ins
+RECONCILE_GIVE_UP = timedelta(minutes=60)      # then a session still waiting is alerted
 CAT_MARGIN = timedelta(minutes=5)              # no catastrophe exit this close to open or decision
 BUSY_MONITOR_PASSES = 3                        # monitor passes lost to the lock before a warning
 CORPORATE_ACTION_MOVE = 0.35
@@ -401,9 +401,10 @@ def _close_cycle(now: datetime, session: SessionDay, run_id: str, *, broker: Bro
         unknown=list(sent.unknown), not_sent=list(sent.not_sent), moc_fallback=sent.moc_fallback,
         blocked_symbols=blocked, entries_block_reason=block_reason,
         exposure_after=to_jsonable(plan.exposure_after))
-    if sent.unknown:            # not completed: the service asks again and re-sends by id
-        summary["status"] = "pending"
     _beat(store, mode, now, {"cycle": "close", "session_date": day.isoformat()})
+    if sent.unknown:            # not completed: the service asks again and re-sends by id
+        return {**summary, "status": "pending"}
+    # Sent once, by the pass that completes the run.
     missing = sum(1 for reason in blocked.values() if reason == "no_data")
     notifier.send("info", f"Close run {day}",
                   f"{summary['entries']} entries, {summary['exits']} exits, {summary['skips']} "
@@ -422,7 +423,9 @@ def _blocked_symbols(broker: Broker, store: Store, notifier: Notifier, now: date
     No entry without today's bar and a fresh quote, and none in a symbol that
     a catastrophe exit left today.  No order at all, exit or entry, in a
     symbol whose position does not reconcile, that has someone else's working
-    order, or that already has a working order of the book.  A symbol the
+    order, that already has a working order of the book, or in which an
+    intraday exit of the book went unanswered (it may still reach the
+    broker).  A symbol the
     broker reports as not tradable has no data for a known reason and gets no
     entry anyway (``not_tradable``), so it is not counted as missing data.
     """
@@ -443,6 +446,9 @@ def _blocked_symbols(broker: Broker, store: Store, notifier: Notifier, now: date
             frozen[order.symbol] = "foreign_order"
         elif execution.order_kind(order.client_order_id) != execution.CLOSE_KIND:
             frozen.setdefault(order.symbol, "open_order")
+    for row in execution.unanswered(store, day):
+        if execution.order_kind(row["client_order_id"]) != execution.CLOSE_KIND:
+            frozen.setdefault(row["symbol"], "unanswered_order")
     # Fills of today's own orders that are not booked yet count as expected (a
     # resumed run, an intraday exit still working); an earlier session's do not.
     mismatches = execution.reconcile_positions(store, broker, include_unsettled=True, since=day)
@@ -520,9 +526,10 @@ def _recheck_resumed_plan(plan: BookPlan, store: Store, broker: Broker, day: dat
     the risk mode or the account no longer allows becomes a skip, and each
     symbol's order is netted again from what is left.  An order netted again
     replaces an unsent intent under the next retry id when sending.  Only when
-    the earlier order may still reach the broker (its submission went
-    unanswered) or the broker already holds one under that side is the symbol
-    withheld.  Returns the plan and the withheld exits (lot id -> reason).
+    an earlier order of the symbol, on either side, may still reach the
+    broker (its submission went unanswered) or is already held there is the
+    symbol withheld: the same lot must never sit in two orders that may both
+    reach the broker.  Returns the plan and the withheld exits (lot id -> reason).
     """
     rows = {row["client_order_id"]: row for row in store.orders(day)}
 
@@ -565,8 +572,10 @@ def _recheck_resumed_plan(plan: BookPlan, store: Store, broker: Broker, day: dat
             continue                    # nothing left, or an internal cross
         order = OrderIntent(symbol, "buy" if net > 0 else "sell", abs(net), parts[0].ref_price,
                             parts)
-        key = live(symbol, order.side)
-        if key is not None and (answered(key) or execution.unknown_outcome(store, key)):
+        earlier = [key for key in (live(symbol, "buy"), live(symbol, "sell")) if key is not None
+                   and (answered(key) or execution.unknown_outcome(store, key))]
+        if earlier:
+            key = earlier[0]
             reason = (f"the earlier order {key} for other shares "
                       + ("is at the broker" if answered(key) else "may still reach the broker"))
             withheld.update({item.lot_id or "": reason for item in parts
@@ -611,11 +620,14 @@ def run_reconcile(now: datetime, *, broker: Broker, data: MarketData, store: Sto
     """Book the session's fills once the official closes are known.
 
     Runs from ``reconcile_minutes_after_close`` after the close and may be
-    called again until every order of the session is terminal.  While the
-    benchmark's official close is not published yet it records nothing and
-    answers ``waiting_for_official_close``; 60 minutes after the close it
-    stops waiting and uses each symbol's latest earlier close instead.
-    ``session_date`` reconciles an earlier session (catch-up after downtime).
+    called again until every order of the session is terminal.  Until the
+    official close of the benchmark and of every symbol booked today (orders
+    and internal crosses) is published it records nothing and answers
+    ``waiting_for_official_close``, however long that takes: no other price
+    may enter the lots, the benchmark series or the slippage figures, and the
+    service's catch-up finishes the session later.  Only a symbol that is
+    merely marked (an open lot not traded today) may take its latest earlier
+    close as a stand-in.  ``session_date`` reconciles an earlier session.
     """
     session = session_on(broker, session_date or now.astimezone(NEW_YORK).date())
     if session is None:
@@ -630,10 +642,7 @@ def run_reconcile(now: datetime, *, broker: Broker, data: MarketData, store: Sto
         row["symbol"] for row in store.decisions(day) if row["action"] != Action.SKIP.value}
     symbols = sorted(traded | {lot.symbol for lot in store.open_lots()} | {benchmark})
     closes = _official_closes(data, symbols, day)
-    # Every symbol that is booked today (orders, crosses) and the benchmark
-    # wait for their official close; only lots that are merely marked may use
-    # a stand-in before the limit.
-    if not (traded | {benchmark}) <= set(closes) and now < session.close + RECONCILE_GIVE_UP:
+    if not (traded | {benchmark}) <= set(closes):
         return {"status": "waiting_for_official_close", "session_date": day.isoformat()}
     stand_ins = sorted(set(symbols) - set(closes))
     if stand_ins:
@@ -711,8 +720,9 @@ def _reconcile_cycle(now: datetime, session: SessionDay, run_id: str,
              f"{order_id}: {reason}")
     if stand_ins:
         _say(store, notifier, now, "warning", "stand_in_close", "No official close",
-             f"{', '.join(stand_ins)} had no official close for {day}; the latest earlier "
-             "close was used to book and mark them.", key=f"stand-in-{day}")
+             f"{', '.join(stand_ins)} had no official close for {day}; they were not traded "
+             "that session, and their latest earlier close was used to mark their open lots.",
+             key=f"stand-in-{day}")
 
     still_open = [row["lot_id"] for row in store.decisions(day)
                   if row["action"] == Action.EXIT.value and row["lot_id"]
@@ -1000,10 +1010,7 @@ def tick(now: datetime, state: dict[str, Any], *, broker: Broker, data: MarketDa
             status = cycle("reconcile", lambda: run_reconcile(now, **deps))
             if status != "completed" and now >= session.close + RECONCILE_GIVE_UP:
                 state["reconcile_over"] = True
-                _say(store, notifier, now, "critical", "reconcile_incomplete",
-                     "Session not reconciled",
-                     f"{day} is still not reconciled 60 minutes after the close (last status: "
-                     f"{status}). Run `run-reconcile` after checking the account.")
+                _alert_unreconciled(store, notifier, now, day, status)
 
     beat = state.get("heartbeat_at")
     if beat is None or (now - beat).total_seconds() >= schedule.heartbeat_stale_seconds / 3:
@@ -1042,10 +1049,25 @@ def _catch_up(now: datetime, day: date, cycle: Callable[[str, Callable[[], dict]
             status = cycle("catch_up_reconcile",
                            lambda past=past: run_reconcile(now, session_date=past, **deps))
             done = done and status not in ("busy", "error", "failed")
+            if status != "completed":
+                _alert_unreconciled(store, deps["notifier"], now, past, status)
         if first and past.isoformat() >= first[0]["session_date"] \
                 and not _completed(store, "close", past):
             _alert_missed_close(store, deps["notifier"], now, past)
     return done
+
+
+def _alert_unreconciled(store: Store, notifier: Notifier, now: datetime, day: date,
+                        status: str) -> None:
+    """A session that is still not reconciled an hour after its close (from
+    the loop) or at the start of a later day (from the catch-up)."""
+    _say(store, notifier, now, "critical", "reconcile_incomplete", "Session not reconciled",
+         f"{day} is not reconciled yet (last status: {status}). Its fills are not booked as "
+         "lots, so the next close run finds positions that do not reconcile and blocks new "
+         "entries. The service tries again at the start of each day for ten days; "
+         "`run-reconcile --session-date` does the same by hand. Waiting for official closes is "
+         "normal for a few hours; check the data feed and the account if it lasts into the next "
+         "day.", key=f"unreconciled-session-{day}")
 
 
 def _alert_missed_close(store: Store, notifier: Notifier, now: datetime, day: date,

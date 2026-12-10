@@ -47,7 +47,7 @@ from book.backtest import run_backtest
 from book.config import Config, load_config
 from book.public_data import parse_chart
 from book.store import Store
-from tests.test_execution import make_config, random_bars
+from tests.test_execution import SLEEVES, make_config, random_bars
 
 REPOSITORY = Path(__file__).resolve().parents[1]
 CACHE_VARIABLE = "BOOK_E2E_CACHE"
@@ -142,3 +142,38 @@ def test_replay_matches_the_backtest_on_real_data_with_the_repository_config(tmp
     replayed = assert_replay_matches_backtest(config, bars, tmp_path / "journal")
     assert len({row["sleeve"] for row in replayed["trades"]}) >= 3
     assert not (REPOSITORY / "runtime").exists()
+
+
+def test_stock_shorts_and_the_weekly_reversal_go_through_the_live_cycles(tmp_path):
+    # The switched-off single-stock rules, switched on: short stock entries
+    # (stock_short sizing, the short caps) and the weekly cross-sectional
+    # rebalance must run in the close and reconcile cycles as in the backtest.
+    stocks = {"AAPL": "Information Technology", "MSFT": "Information Technology",
+              "NVDA": "Information Technology", "ORCL": "Information Technology",
+              "JPM": "Financials", "BAC": "Financials", "WFC": "Financials", "GS": "Financials"}
+    bars = random_bars(["SPY", "QQQ", "XLF", *stocks], sessions=TWO_YEARS + 260, seed=5)
+    sleeves = [*SLEEVES,
+               {"name": "stock_rally_fade", "kind": "rally_fade", "side": "short",
+                "groups": ["stock"], "size_multiplier": 0.25, "priority": 50,
+                "params": {"rsi_period": 2, "rsi_above": 90, "trend_sma": 200, "exit_sma": 5,
+                           "max_hold_days": 10}},
+               {"name": "stock_xs_reversal", "kind": "xs_reversal", "side": "long",
+                "groups": ["stock"], "size_multiplier": 0.25, "priority": 60,
+                "params": {"lookback_days": 5, "names_per_side": 2, "sector_neutral": 1}}]
+    config = without_risk_stops(make_config(tmp_path, sleeves=sleeves, universe={
+        "index_etfs": ["SPY", "QQQ"], "sector_etfs": {"XLF": "Financials"}, "stocks": stocks,
+        "filters": {"min_history_bars": 210}}))
+    replayed = assert_replay_matches_backtest(config, bars, tmp_path / "journal")
+    trades = replayed["trades"]
+    fades = [row for row in trades if row["sleeve"] == "stock_rally_fade"]
+    assert fades and {row["side"] for row in fades} == {"short"}
+    weekly = [row for row in trades if row["sleeve"] == "stock_xs_reversal"]
+    assert {row["side"] for row in weekly} == {"long", "short"}
+    sessions = bars["SPY"].index
+
+    def first_of_its_week(day) -> bool:
+        stamp = pd.Timestamp(str(day)[:10])
+        before = sessions[sessions.get_loc(stamp) - 1]
+        return stamp.isocalendar()[:2] != before.isocalendar()[:2]
+    assert all(first_of_its_week(row["entry_date"]) and first_of_its_week(row["exit_date"])
+               for row in weekly)

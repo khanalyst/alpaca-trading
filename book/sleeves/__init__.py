@@ -16,7 +16,6 @@ SLEEVE_CLASSES: dict[str, type[BaseSleeve]] = {
     "dip_buy": RsiSleeve,
     "rally_fade": RsiSleeve,
     "weak_close": IbsSleeve,
-    "strong_close_fade": IbsSleeve,
     "xs_reversal": XsReversalSleeve,
 }
 
