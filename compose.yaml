@@ -56,10 +56,8 @@ services:
     configs:
       - source: book_config
         target: /app/config.yaml
-        mode: 0444
       - source: book_universe
         target: /app/universe/stocks.csv
-        mode: 0444
     volumes:
       - runtime-data:/app/runtime
       - outbox-data:/app/runtime/outbox
@@ -87,10 +85,8 @@ services:
     configs:
       - source: book_config
         target: /app/config.yaml
-        mode: 0444
       - source: book_universe
         target: /app/universe/stocks.csv
-        mode: 0444
     volumes:
       - runtime-data:/app/runtime:ro
     cpus: "0.25"
@@ -114,10 +110,8 @@ services:
     configs:
       - source: book_config
         target: /app/config.yaml
-        mode: 0444
       - source: book_universe
         target: /app/universe/stocks.csv
-        mode: 0444
     volumes:
       # The analyst sees the outbox only, read-only. It has no journal, no
       # broker credentials and no route to the trader.
