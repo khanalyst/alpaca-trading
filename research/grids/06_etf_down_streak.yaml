@@ -1,0 +1,12 @@
+id: etf_down_streak
+title: Buying a run of lower closes in ETFs
+rationale: A second way to define a short-term dip, by count of down days and not by RSI. If the dip effect
+  is real it should show under a different definition.
+kind: down_streak
+groups: [index_etf, sector_etf]
+fixed: {trend_sma: 200, max_hold_days: 10}
+grid:
+  down_days: [3, 4, 5]
+  exit_sma: [5, 10]
+in_sample: ['2003-01-02', '2015-12-31']
+holdout: ['2016-01-04', '2026-12-24']

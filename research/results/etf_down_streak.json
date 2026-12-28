@@ -1,0 +1,515 @@
+{
+  "id": "etf_down_streak",
+  "title": "Buying a run of lower closes in ETFs",
+  "rationale": "A second way to define a short-term dip, by count of down days and not by RSI. If the dip effect is real it should show under a different definition.",
+  "origin": "human",
+  "generated_at": "2026-12-28T19:30:06Z",
+  "code_version": "fbcfce9+working-tree",
+  "spec": {
+    "id": "etf_down_streak",
+    "title": "Buying a run of lower closes in ETFs",
+    "rationale": "A second way to define a short-term dip, by count of down days and not by RSI. If the dip effect is real it should show under a different definition.",
+    "kind": "down_streak",
+    "groups": [
+      "index_etf",
+      "sector_etf"
+    ],
+    "fixed": {
+      "trend_sma": 200,
+      "max_hold_days": 10
+    },
+    "grid": {
+      "down_days": [
+        3,
+        4,
+        5
+      ],
+      "exit_sma": [
+        5,
+        10
+      ]
+    },
+    "in_sample": [
+      "2003-01-02",
+      "2015-12-31"
+    ],
+    "holdout": [
+      "2016-01-04",
+      "2026-12-24"
+    ]
+  },
+  "spec_sha256": "f701ce1042a01bce32d25a12554aa334168c6d3ee93a6cf713fd307d9843be1c",
+  "simulation": {
+    "kind": "down_streak",
+    "side": "long",
+    "groups": [
+      "index_etf",
+      "sector_etf"
+    ],
+    "symbols": [
+      "DIA",
+      "IWM",
+      "QQQ",
+      "SPY",
+      "XLB",
+      "XLE",
+      "XLF",
+      "XLI",
+      "XLK",
+      "XLP",
+      "XLU",
+      "XLV",
+      "XLY"
+    ],
+    "symbols_with_data": 13,
+    "in_sample": [
+      "2003-01-02",
+      "2015-12-31"
+    ],
+    "holdout": [
+      "2016-01-04",
+      "2026-12-24"
+    ],
+    "fills": "at the session close, worsened by the one-way cost",
+    "one_way_cost_bps": {
+      "index_etf": 2.0,
+      "sector_etf": 2.0,
+      "stock": 3.0
+    },
+    "initial_equity": 1000000.0,
+    "size_multiplier": 1.0,
+    "benchmark": "SPY",
+    "portfolio": {
+      "sizes": {
+        "index_etf": 0.1,
+        "sector_etf": 0.1,
+        "stock_long": 0.04,
+        "stock_short": 0.03
+      },
+      "caps": {
+        "index_etf_gross": 0.3,
+        "sector_etf_gross": 0.4,
+        "per_stock_sector_gross": 0.15,
+        "per_symbol_gross": 0.1,
+        "long_gross": 0.6,
+        "short_gross": 0.3,
+        "gross": 0.8,
+        "max_positions": 40
+      },
+      "min_order_notional": 200.0
+    }
+  },
+  "selection": {
+    "rule": "highest in-sample alpha t-statistic among variants with at least 30 in-sample trades; it must be positive",
+    "selected": 1,
+    "selected_params": {
+      "trend_sma": 200.0,
+      "max_hold_days": 10.0,
+      "down_days": 3.0,
+      "exit_sma": 10.0
+    },
+    "variants_positive_in_sample": 6
+  },
+  "variants": [
+    {
+      "params": {
+        "trend_sma": 200.0,
+        "max_hold_days": 10.0,
+        "down_days": 3.0,
+        "exit_sma": 5.0
+      },
+      "in_sample": {
+        "start": "2003-01-02",
+        "end": "2015-12-31",
+        "sessions": 3273,
+        "cagr": 0.031051146292516707,
+        "annual_vol": 0.03852941173188323,
+        "sharpe": 0.8129802863192329,
+        "max_drawdown": -0.09140867904955186,
+        "beta": 0.08339662695650572,
+        "alpha_annual": 0.022758767442077214,
+        "alpha_t": 2.437355953908042,
+        "avg_long_exposure": 0.1114437550433584,
+        "avg_short_exposure": 0.0,
+        "trades": {
+          "n": 1110,
+          "win_rate": 0.7315315315315315,
+          "mean_pnl_bps": 36.50387049072489,
+          "t": 3.551570832962876,
+          "mean_excess_bps": 0.9138544636310714,
+          "excess_t": 0.29415882196771886,
+          "weeks": 372,
+          "median_pnl_bps": 65.52081011394705,
+          "best_pnl_bps": 590.8588235442003,
+          "worst_pnl_bps": -1742.7090085123475,
+          "mean_holding_days": 3.3063063063063063,
+          "total_pnl": 487594.7078931499
+        }
+      },
+      "holdout": {
+        "start": "2016-01-04",
+        "end": "2026-12-24",
+        "sessions": 2761,
+        "cagr": 0.02558020476134737,
+        "annual_vol": 0.040583588884979156,
+        "sharpe": 0.6427171993204631,
+        "max_drawdown": -0.08739540080715291,
+        "beta": 0.11528138486501295,
+        "alpha_annual": 0.008817869008003139,
+        "alpha_t": 0.8788745815262169,
+        "avg_long_exposure": 0.1353084464248446,
+        "avg_short_exposure": 0.0,
+        "trades": {
+          "n": 1091,
+          "win_rate": 0.7085242896425298,
+          "mean_pnl_bps": 25.872515426220478,
+          "t": 3.18805011697433,
+          "mean_excess_bps": -2.98041446878032,
+          "excess_t": -0.6171867935394472,
+          "weeks": 379,
+          "median_pnl_bps": 55.14772199239681,
+          "best_pnl_bps": 535.016445928993,
+          "worst_pnl_bps": -1348.6385034972404,
+          "mean_holding_days": 3.4491292392300643,
+          "total_pnl": 474282.03364836634
+        }
+      }
+    },
+    {
+      "params": {
+        "trend_sma": 200.0,
+        "max_hold_days": 10.0,
+        "down_days": 3.0,
+        "exit_sma": 10.0
+      },
+      "in_sample": {
+        "start": "2003-01-02",
+        "end": "2015-12-31",
+        "sessions": 3273,
+        "cagr": 0.037374148528568574,
+        "annual_vol": 0.04366490509972601,
+        "sharpe": 0.8622378043028981,
+        "max_drawdown": -0.0914074463873511,
+        "beta": 0.1046895942843776,
+        "alpha_annual": 0.02689784635433252,
+        "alpha_t": 2.70358295924031,
+        "avg_long_exposure": 0.1435225159634404,
+        "avg_short_exposure": 0.0,
+        "trades": {
+          "n": 1074,
+          "win_rate": 0.776536312849162,
+          "mean_pnl_bps": 45.22043764184544,
+          "t": 3.9886553199187413,
+          "mean_excess_bps": -4.748506089316152,
+          "excess_t": -1.3750148407204363,
+          "weeks": 358,
+          "median_pnl_bps": 76.62642273772668,
+          "best_pnl_bps": 637.6475464245557,
+          "worst_pnl_bps": -1742.7090085123475,
+          "mean_holding_days": 4.401303538175046,
+          "total_pnl": 610537.2249427896
+        }
+      },
+      "holdout": {
+        "start": "2016-01-04",
+        "end": "2026-12-24",
+        "sessions": 2761,
+        "cagr": 0.01827258878374005,
+        "annual_vol": 0.04654710209137279,
+        "sharpe": 0.4123296176336244,
+        "max_drawdown": -0.11792653603954473,
+        "beta": 0.15246633963949008,
+        "alpha_annual": -0.003642410722895866,
+        "alpha_t": -0.33863307555117805,
+        "avg_long_exposure": 0.17475024412978268,
+        "avg_short_exposure": 0.0,
+        "trades": {
+          "n": 1038,
+          "win_rate": 0.7292870905587668,
+          "mean_pnl_bps": 20.116638964270294,
+          "t": 1.638282975900161,
+          "mean_excess_bps": -1.8472223672033978,
+          "excess_t": -0.310578218273356,
+          "weeks": 372,
+          "median_pnl_bps": 64.77143368395888,
+          "best_pnl_bps": 710.2859110049798,
+          "worst_pnl_bps": -2851.9283600178424,
+          "mean_holding_days": 4.6830443159922925,
+          "total_pnl": 353420.2424426249
+        }
+      }
+    },
+    {
+      "params": {
+        "trend_sma": 200.0,
+        "max_hold_days": 10.0,
+        "down_days": 4.0,
+        "exit_sma": 5.0
+      },
+      "in_sample": {
+        "start": "2003-01-02",
+        "end": "2015-12-31",
+        "sessions": 3273,
+        "cagr": 0.016759223234358966,
+        "annual_vol": 0.028222691285071388,
+        "sharpe": 0.603061337667866,
+        "max_drawdown": -0.08557741563993104,
+        "beta": 0.047329050330229064,
+        "alpha_annual": 0.012159291460964075,
+        "alpha_t": 1.6102913234010046,
+        "avg_long_exposure": 0.04839757725149722,
+        "avg_short_exposure": 0.0,
+        "trades": {
+          "n": 506,
+          "win_rate": 0.7766798418972332,
+          "mean_pnl_bps": 43.65627938619599,
+          "t": 2.298770980999732,
+          "mean_excess_bps": 7.578724245194672,
+          "excess_t": 1.6870916363913888,
+          "weeks": 212,
+          "median_pnl_bps": 72.50835584499572,
+          "best_pnl_bps": 568.5308554556401,
+          "worst_pnl_bps": -1537.6518413218266,
+          "mean_holding_days": 3.150197628458498,
+          "total_pnl": 240936.72839406255
+        }
+      },
+      "holdout": {
+        "start": "2016-01-04",
+        "end": "2026-12-24",
+        "sessions": 2761,
+        "cagr": 0.008128359172473898,
+        "annual_vol": 0.026079377659656927,
+        "sharpe": 0.3234670077313891,
+        "max_drawdown": -0.0582924166547808,
+        "beta": 0.05344416012499243,
+        "alpha_annual": 0.00043138970187443527,
+        "alpha_t": 0.06761964754520926,
+        "avg_long_exposure": 0.061158040683928244,
+        "avg_short_exposure": 0.0,
+        "trades": {
+          "n": 480,
+          "win_rate": 0.68125,
+          "mean_pnl_bps": 18.76829411465709,
+          "t": 1.8726543189539269,
+          "mean_excess_bps": -12.839185318796313,
+          "excess_t": -1.9222499896894731,
+          "weeks": 224,
+          "median_pnl_bps": 51.06781314816566,
+          "best_pnl_bps": 427.0290648222752,
+          "worst_pnl_bps": -868.9802125327072,
+          "mean_holding_days": 3.5458333333333334,
+          "total_pnl": 115096.46397116655
+        }
+      }
+    },
+    {
+      "params": {
+        "trend_sma": 200.0,
+        "max_hold_days": 10.0,
+        "down_days": 4.0,
+        "exit_sma": 10.0
+      },
+      "in_sample": {
+        "start": "2003-01-02",
+        "end": "2015-12-31",
+        "sessions": 3273,
+        "cagr": 0.02496531554756043,
+        "annual_vol": 0.032880181176408334,
+        "sharpe": 0.7664597633905343,
+        "max_drawdown": -0.08109369295177948,
+        "beta": 0.06383852968375987,
+        "alpha_annual": 0.01864507973107876,
+        "alpha_t": 2.2438237066593154,
+        "avg_long_exposure": 0.07569336016183288,
+        "avg_short_exposure": 0.0,
+        "trades": {
+          "n": 493,
+          "win_rate": 0.7789046653144016,
+          "mean_pnl_bps": 66.29970521428487,
+          "t": 3.063968269180591,
+          "mean_excess_bps": 3.9900052376750113,
+          "excess_t": 0.7079743800400075,
+          "weeks": 211,
+          "median_pnl_bps": 110.67212410618588,
+          "best_pnl_bps": 953.3904547148819,
+          "worst_pnl_bps": -1537.6518413218266,
+          "mean_holding_days": 5.052738336713996,
+          "total_pnl": 377500.3264493978
+        }
+      },
+      "holdout": {
+        "start": "2016-01-04",
+        "end": "2026-12-24",
+        "sessions": 2761,
+        "cagr": 0.0018562795520880027,
+        "annual_vol": 0.03436389690161569,
+        "sharpe": 0.07116683925345542,
+        "max_drawdown": -0.09225013986896125,
+        "beta": 0.09104303623898191,
+        "alpha_annual": -0.011190110325819165,
+        "alpha_t": -1.3522886217977192,
+        "avg_long_exposure": 0.09352079161636796,
+        "avg_short_exposure": 0.0,
+        "trades": {
+          "n": 457,
+          "win_rate": 0.6936542669584245,
+          "mean_pnl_bps": 5.348075232831412,
+          "t": 0.2904181249196322,
+          "mean_excess_bps": -15.98119533644053,
+          "excess_t": -1.8166705016698594,
+          "weeks": 222,
+          "median_pnl_bps": 64.9954662089769,
+          "best_pnl_bps": 746.6043738435446,
+          "worst_pnl_bps": -1606.2772054010654,
+          "mean_holding_days": 5.693654266958425,
+          "total_pnl": 28275.99592613874
+        }
+      }
+    },
+    {
+      "params": {
+        "trend_sma": 200.0,
+        "max_hold_days": 10.0,
+        "down_days": 5.0,
+        "exit_sma": 5.0
+      },
+      "in_sample": {
+        "start": "2003-01-02",
+        "end": "2015-12-31",
+        "sessions": 3273,
+        "cagr": 0.005833744388033191,
+        "annual_vol": 0.022276536479957414,
+        "sharpe": 0.2723388372089904,
+        "max_drawdown": -0.09091036307761724,
+        "beta": 0.02727200510145822,
+        "alpha_annual": 0.0032659143909002115,
+        "alpha_t": 0.49471401565583933,
+        "avg_long_exposure": 0.01756475568915262,
+        "avg_short_exposure": 0.0,
+        "trades": {
+          "n": 183,
+          "win_rate": 0.7759562841530054,
+          "mean_pnl_bps": 42.75723465559912,
+          "t": 1.0709280081213317,
+          "mean_excess_bps": 9.019437694845871,
+          "excess_t": 1.103797604075297,
+          "weeks": 97,
+          "median_pnl_bps": 85.42220900710218,
+          "best_pnl_bps": 379.26744387151155,
+          "worst_pnl_bps": -1308.90356299192,
+          "mean_holding_days": 3.1639344262295084,
+          "total_pnl": 78476.151935942
+        }
+      },
+      "holdout": {
+        "start": "2016-01-04",
+        "end": "2026-12-24",
+        "sessions": 2761,
+        "cagr": 0.006845731318908754,
+        "annual_vol": 0.016964405089246834,
+        "sharpe": 0.41064130878199057,
+        "max_drawdown": -0.03236414679378208,
+        "beta": 0.029501099080884934,
+        "alpha_annual": 0.002547852525770039,
+        "alpha_t": 0.6102389820904388,
+        "avg_long_exposure": 0.026000930789186017,
+        "avg_short_exposure": 0.0,
+        "trades": {
+          "n": 216,
+          "win_rate": 0.7453703703703703,
+          "mean_pnl_bps": 35.00964652297905,
+          "t": 2.3850657507223896,
+          "mean_excess_bps": -13.558174325810203,
+          "excess_t": -1.43045898960745,
+          "weeks": 130,
+          "median_pnl_bps": 61.53506867011105,
+          "best_pnl_bps": 417.85829860603087,
+          "worst_pnl_bps": -855.9392107270158,
+          "mean_holding_days": 3.3518518518518516,
+          "total_pnl": 83704.05933616744
+        }
+      }
+    },
+    {
+      "params": {
+        "trend_sma": 200.0,
+        "max_hold_days": 10.0,
+        "down_days": 5.0,
+        "exit_sma": 10.0
+      },
+      "in_sample": {
+        "start": "2003-01-02",
+        "end": "2015-12-31",
+        "sessions": 3273,
+        "cagr": 0.008968395788123251,
+        "annual_vol": 0.0241463587335321,
+        "sharpe": 0.3819144419077578,
+        "max_drawdown": -0.09284671047147897,
+        "beta": 0.03404321418259455,
+        "alpha_annual": 0.0057255841429996596,
+        "alpha_t": 0.8289860115663968,
+        "avg_long_exposure": 0.030401222442748985,
+        "avg_short_exposure": 0.0,
+        "trades": {
+          "n": 180,
+          "win_rate": 0.7777777777777778,
+          "mean_pnl_bps": 66.11761614825308,
+          "t": 1.555357134335499,
+          "mean_excess_bps": 5.888283906698987,
+          "excess_t": 0.5087720230353513,
+          "weeks": 97,
+          "median_pnl_bps": 127.66363562563,
+          "best_pnl_bps": 499.10484549287037,
+          "worst_pnl_bps": -1251.3079748770983,
+          "mean_holding_days": 5.555555555555555,
+          "total_pnl": 122954.49129588112
+        }
+      },
+      "holdout": {
+        "start": "2016-01-04",
+        "end": "2026-12-24",
+        "sessions": 2761,
+        "cagr": 0.00697542673868079,
+        "annual_vol": 0.023597616459434877,
+        "sharpe": 0.3063769944164892,
+        "max_drawdown": -0.06915914693954162,
+        "beta": 0.05396353532745517,
+        "alpha_annual": -0.0008524495106842996,
+        "alpha_t": -0.14415483844442234,
+        "avg_long_exposure": 0.04339493790786886,
+        "avg_short_exposure": 0.0,
+        "trades": {
+          "n": 212,
+          "win_rate": 0.7452830188679245,
+          "mean_pnl_bps": 37.078785796813506,
+          "t": 1.3981368380604613,
+          "mean_excess_bps": -16.083123433655707,
+          "excess_t": -1.23605457359918,
+          "weeks": 129,
+          "median_pnl_bps": 102.85170378523945,
+          "best_pnl_bps": 678.1468344037634,
+          "worst_pnl_bps": -2003.1972347040494,
+          "mean_holding_days": 5.693396226415095,
+          "total_pnl": 88865.12577742097
+        }
+      }
+    }
+  ],
+  "test": {
+    "index": 6,
+    "metric": "holdout alpha t-statistic against the benchmark, one-sided",
+    "alpha_t": -0.33863307555117805,
+    "p_value": 0.6325569187214137,
+    "level": 0.00015481534829006022,
+    "discovery": false,
+    "cost_stress": {
+      "cost_multiplier": 3.0,
+      "alpha_annual": -0.011229991359833665,
+      "alpha_t": -1.0496817071666331,
+      "cagr": 0.010586129508529885,
+      "mean_pnl_bps": 12.103749847198715
+    },
+    "verdict": "rejected"
+  }
+}

@@ -1,0 +1,12 @@
+id: stock_down_streak
+title: Buying a run of lower closes in stocks
+rationale: The down-day definition of a dip, on single stocks.
+kind: down_streak
+groups: [stock]
+size_multiplier: 0.25
+fixed: {trend_sma: 200, max_hold_days: 10}
+grid:
+  down_days: [3, 4, 5]
+  exit_sma: [5, 10]
+in_sample: ['2016-01-04', '2020-12-31']
+holdout: ['2021-01-04', '2026-12-24']

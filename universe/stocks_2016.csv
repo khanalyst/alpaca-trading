@@ -1,0 +1,97 @@
+# Research universe: the large caps of January 2016 that still have a price history.
+# Used by the research grids so that stock tests do not pick today's winners in hindsight.
+# Nine names of the original list are missing (acquired, merged or delisted since 2016:
+# AGN, CELG, MON, RTN, TWX, WBA, EMC, DOW, FOXA), so some survivorship bias remains.
+symbol,sector
+CMCSA,Communication Services
+DIS,Communication Services
+GOOGL,Communication Services
+META,Communication Services
+T,Communication Services
+VZ,Communication Services
+AMZN,Consumer Discretionary
+BKNG,Consumer Discretionary
+F,Consumer Discretionary
+GM,Consumer Discretionary
+HD,Consumer Discretionary
+LOW,Consumer Discretionary
+MCD,Consumer Discretionary
+NKE,Consumer Discretionary
+SBUX,Consumer Discretionary
+TGT,Consumer Discretionary
+CL,Consumer Staples
+COST,Consumer Staples
+KHC,Consumer Staples
+KO,Consumer Staples
+MDLZ,Consumer Staples
+MO,Consumer Staples
+PEP,Consumer Staples
+PG,Consumer Staples
+PM,Consumer Staples
+WMT,Consumer Staples
+COP,Energy
+CVX,Energy
+HAL,Energy
+KMI,Energy
+OXY,Energy
+SLB,Energy
+XOM,Energy
+AIG,Financials
+ALL,Financials
+AXP,Financials
+BAC,Financials
+BLK,Financials
+BNY,Financials
+BRK.B,Financials
+C,Financials
+COF,Financials
+GS,Financials
+JPM,Financials
+MA,Financials
+MET,Financials
+MS,Financials
+PYPL,Financials
+USB,Financials
+V,Financials
+WFC,Financials
+ABBV,Health Care
+ABT,Health Care
+AMGN,Health Care
+BIIB,Health Care
+BMY,Health Care
+CVS,Health Care
+DHR,Health Care
+GILD,Health Care
+JNJ,Health Care
+LLY,Health Care
+MDT,Health Care
+MRK,Health Care
+PFE,Health Care
+UNH,Health Care
+BA,Industrials
+CAT,Industrials
+EMR,Industrials
+FDX,Industrials
+GD,Industrials
+GE,Industrials
+HON,Industrials
+LMT,Industrials
+MMM,Industrials
+RTX,Industrials
+UNP,Industrials
+UPS,Industrials
+AAPL,Information Technology
+ACN,Information Technology
+CSCO,Information Technology
+IBM,Information Technology
+INTC,Information Technology
+MSFT,Information Technology
+ORCL,Information Technology
+QCOM,Information Technology
+TXN,Information Technology
+DD,Materials
+SPG,Real Estate
+DUK,Utilities
+EXC,Utilities
+NEE,Utilities
+SO,Utilities

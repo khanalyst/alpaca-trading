@@ -1,0 +1,155 @@
+{
+  "id": "ref_etf_dip_buy_pre2016",
+  "title": "The configured ETF dip buy on 2003 to 2015",
+  "rationale": "etf_dip_buy was chosen on 2016 to 2026. The thirteen years before that played no part in the choice, so they are a clean test of the configured parameters.",
+  "origin": "baseline",
+  "generated_at": "2026-12-28T19:29:16Z",
+  "code_version": "fbcfce9+working-tree",
+  "spec": {
+    "id": "ref_etf_dip_buy_pre2016",
+    "title": "The configured ETF dip buy on 2003 to 2015",
+    "rationale": "etf_dip_buy was chosen on 2016 to 2026. The thirteen years before that played no part in the choice, so they are a clean test of the configured parameters.",
+    "origin": "baseline",
+    "kind": "dip_buy",
+    "groups": [
+      "index_etf",
+      "sector_etf"
+    ],
+    "fixed": {
+      "rsi_period": 2,
+      "trend_sma": 200,
+      "max_hold_days": 10,
+      "rsi_below": 10,
+      "exit_sma": 5
+    },
+    "holdout": [
+      "2003-01-02",
+      "2015-12-31"
+    ]
+  },
+  "spec_sha256": "b0c4c83ab1fb23d2f2d5f89e1b48db20615bd6a22b66b405b83c256bd095574a",
+  "simulation": {
+    "kind": "dip_buy",
+    "side": "long",
+    "groups": [
+      "index_etf",
+      "sector_etf"
+    ],
+    "symbols": [
+      "DIA",
+      "IWM",
+      "QQQ",
+      "SPY",
+      "XLB",
+      "XLE",
+      "XLF",
+      "XLI",
+      "XLK",
+      "XLP",
+      "XLU",
+      "XLV",
+      "XLY"
+    ],
+    "symbols_with_data": 13,
+    "in_sample": null,
+    "holdout": [
+      "2003-01-02",
+      "2015-12-31"
+    ],
+    "fills": "at the session close, worsened by the one-way cost",
+    "one_way_cost_bps": {
+      "index_etf": 2.0,
+      "sector_etf": 2.0,
+      "stock": 3.0
+    },
+    "initial_equity": 1000000.0,
+    "size_multiplier": 1.0,
+    "benchmark": "SPY",
+    "portfolio": {
+      "sizes": {
+        "index_etf": 0.1,
+        "sector_etf": 0.1,
+        "stock_long": 0.04,
+        "stock_short": 0.03
+      },
+      "caps": {
+        "index_etf_gross": 0.3,
+        "sector_etf_gross": 0.4,
+        "per_stock_sector_gross": 0.15,
+        "per_symbol_gross": 0.1,
+        "long_gross": 0.6,
+        "short_gross": 0.3,
+        "gross": 0.8,
+        "max_positions": 40
+      },
+      "min_order_notional": 200.0
+    }
+  },
+  "selection": {
+    "rule": "fixed variant, no selection",
+    "selected": 0,
+    "selected_params": {
+      "rsi_period": 2.0,
+      "trend_sma": 200.0,
+      "max_hold_days": 10.0,
+      "rsi_below": 10.0,
+      "exit_sma": 5.0
+    },
+    "variants_positive_in_sample": null
+  },
+  "variants": [
+    {
+      "params": {
+        "rsi_period": 2.0,
+        "trend_sma": 200.0,
+        "max_hold_days": 10.0,
+        "rsi_below": 10.0,
+        "exit_sma": 5.0
+      },
+      "holdout": {
+        "start": "2003-01-02",
+        "end": "2015-12-31",
+        "sessions": 3273,
+        "cagr": 0.025535093213038262,
+        "annual_vol": 0.041028628695352815,
+        "sharpe": 0.6351381051377418,
+        "max_drawdown": -0.08556417321833065,
+        "beta": 0.09029070360928856,
+        "alpha_annual": 0.0167859348458504,
+        "alpha_t": 1.696456184881658,
+        "avg_long_exposure": 0.11516657939625485,
+        "avg_short_exposure": 0.0,
+        "trades": {
+          "n": 1045,
+          "win_rate": 0.7291866028708134,
+          "mean_pnl_bps": 32.182739748567336,
+          "t": 2.7311257383777225,
+          "mean_excess_bps": -0.9863343785245166,
+          "excess_t": -0.3089472905553119,
+          "weeks": 335,
+          "median_pnl_bps": 63.92923804008133,
+          "best_pnl_bps": 590.8588235442003,
+          "worst_pnl_bps": -1742.7090085123475,
+          "mean_holding_days": 3.6277511961722486,
+          "total_pnl": 387479.18966607784
+        }
+      }
+    }
+  ],
+  "test": {
+    "index": 1,
+    "metric": "holdout alpha t-statistic against the benchmark, one-sided",
+    "alpha_t": 1.696456184881658,
+    "p_value": 0.044899760577271124,
+    "level": 0.0013703860566633443,
+    "discovery": false,
+    "cost_stress": {
+      "cost_multiplier": 3.0,
+      "alpha_annual": 0.01033151367273404,
+      "alpha_t": 1.0502272507756119,
+      "cagr": 0.018953729651587592,
+      "mean_pnl_bps": 24.160201609319298
+    },
+    "verdict": "candidate"
+  }
+}

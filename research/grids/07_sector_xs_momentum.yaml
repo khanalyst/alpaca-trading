@@ -1,0 +1,12 @@
+id: sector_xs_momentum
+title: Monthly rotation into the strongest sector ETFs
+rationale: 'Cross-sectional momentum between sectors (Moskowitz and Grinblatt 1999). Long only: hold the
+  three strongest of nine sector ETFs.'
+kind: xs_momentum
+groups: [sector_etf]
+fixed: {names_per_side: 3, sector_neutral: 0, long_only: 1}
+grid:
+  lookback_days: [63, 126, 252]
+  skip_days: [0, 21]
+in_sample: ['2003-01-02', '2015-12-31']
+holdout: ['2016-01-04', '2026-12-24']

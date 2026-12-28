@@ -1,0 +1,15 @@
+id: multi_asset_breakout
+title: Channel breakouts across equity, bond, gold and commodity ETFs
+rationale: 'A second definition of trend: buy new closing highs, sell new closing lows. Tested separately
+  from the moving-average trend rule to see whether the result depends on the definition.'
+kind: breakout
+groups: [index_etf, sector_etf]
+size_multiplier: 0.2
+universe:
+  extra_etfs: {TLT: Treasuries long, IEF: Treasuries medium, LQD: Corporate bonds, GLD: Gold, DBC: Commodities,
+    EFA: Developed ex US, EEM: Emerging markets, VNQ: Real estate}
+grid:
+  entry_days: [55, 100, 200]
+  exit_days: [20, 50]
+in_sample: ['2003-01-02', '2015-12-31']
+holdout: ['2016-01-04', '2026-12-24']

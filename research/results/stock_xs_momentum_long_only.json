@@ -1,0 +1,470 @@
+{
+  "id": "stock_xs_momentum_long_only",
+  "title": "Monthly stock momentum, long the strongest only",
+  "rationale": "The long leg of stock momentum alone, for a book that keeps single-stock shorts switched off.",
+  "origin": "human",
+  "generated_at": "2026-12-28T19:35:09Z",
+  "code_version": "fbcfce9+working-tree",
+  "spec": {
+    "id": "stock_xs_momentum_long_only",
+    "title": "Monthly stock momentum, long the strongest only",
+    "rationale": "The long leg of stock momentum alone, for a book that keeps single-stock shorts switched off.",
+    "kind": "xs_momentum",
+    "groups": [
+      "stock"
+    ],
+    "size_multiplier": 0.5,
+    "fixed": {
+      "skip_days": 21,
+      "sector_neutral": 1,
+      "long_only": 1
+    },
+    "grid": {
+      "lookback_days": [
+        126,
+        252
+      ],
+      "names_per_side": [
+        10,
+        20
+      ]
+    },
+    "in_sample": [
+      "2016-01-04",
+      "2020-12-31"
+    ],
+    "holdout": [
+      "2021-01-04",
+      "2026-12-24"
+    ]
+  },
+  "spec_sha256": "d8de6b96dc81facba1dd854079adc26e152b0b2673f48f10dab86294b81e1ad5",
+  "simulation": {
+    "kind": "xs_momentum",
+    "side": "long",
+    "groups": [
+      "stock"
+    ],
+    "symbols": [
+      "AAPL",
+      "ABBV",
+      "ABT",
+      "ACN",
+      "AIG",
+      "ALL",
+      "AMGN",
+      "AMZN",
+      "AXP",
+      "BA",
+      "BAC",
+      "BIIB",
+      "BKNG",
+      "BLK",
+      "BMY",
+      "BNY",
+      "BRK.B",
+      "C",
+      "CAT",
+      "CL",
+      "CMCSA",
+      "COF",
+      "COP",
+      "COST",
+      "CSCO",
+      "CVS",
+      "CVX",
+      "DD",
+      "DHR",
+      "DIS",
+      "DUK",
+      "EMR",
+      "EXC",
+      "F",
+      "FDX",
+      "GD",
+      "GE",
+      "GILD",
+      "GM",
+      "GOOGL",
+      "GS",
+      "HAL",
+      "HD",
+      "HON",
+      "IBM",
+      "INTC",
+      "JNJ",
+      "JPM",
+      "KHC",
+      "KMI",
+      "KO",
+      "LLY",
+      "LMT",
+      "LOW",
+      "MA",
+      "MCD",
+      "MDLZ",
+      "MDT",
+      "MET",
+      "META",
+      "MMM",
+      "MO",
+      "MRK",
+      "MS",
+      "MSFT",
+      "NEE",
+      "NKE",
+      "ORCL",
+      "OXY",
+      "PEP",
+      "PFE",
+      "PG",
+      "PM",
+      "PYPL",
+      "QCOM",
+      "RTX",
+      "SBUX",
+      "SLB",
+      "SO",
+      "SPG",
+      "T",
+      "TGT",
+      "TXN",
+      "UNH",
+      "UNP",
+      "UPS",
+      "USB",
+      "V",
+      "VZ",
+      "WFC",
+      "WMT",
+      "XOM"
+    ],
+    "symbols_with_data": 92,
+    "in_sample": [
+      "2016-01-04",
+      "2020-12-31"
+    ],
+    "holdout": [
+      "2021-01-04",
+      "2026-12-24"
+    ],
+    "fills": "at the session close, worsened by the one-way cost",
+    "one_way_cost_bps": {
+      "index_etf": 2.0,
+      "sector_etf": 2.0,
+      "stock": 3.0
+    },
+    "initial_equity": 1000000.0,
+    "size_multiplier": 0.5,
+    "benchmark": "SPY",
+    "portfolio": {
+      "sizes": {
+        "index_etf": 0.1,
+        "sector_etf": 0.1,
+        "stock_long": 0.04,
+        "stock_short": 0.03
+      },
+      "caps": {
+        "index_etf_gross": 0.3,
+        "sector_etf_gross": 0.4,
+        "per_stock_sector_gross": 0.15,
+        "per_symbol_gross": 0.1,
+        "long_gross": 0.6,
+        "short_gross": 0.3,
+        "gross": 0.8,
+        "max_positions": 40
+      },
+      "min_order_notional": 200.0
+    }
+  },
+  "selection": {
+    "rule": "highest in-sample alpha t-statistic among variants with at least 30 in-sample trades; it must be positive",
+    "selected": 1,
+    "selected_params": {
+      "skip_days": 21.0,
+      "sector_neutral": 1.0,
+      "long_only": 1.0,
+      "lookback_days": 126.0,
+      "names_per_side": 20.0
+    },
+    "variants_positive_in_sample": 3
+  },
+  "variants": [
+    {
+      "params": {
+        "skip_days": 21.0,
+        "sector_neutral": 1.0,
+        "long_only": 1.0,
+        "lookback_days": 126.0,
+        "names_per_side": 10.0
+      },
+      "in_sample": {
+        "start": "2016-01-04",
+        "end": "2020-12-31",
+        "sessions": 1259,
+        "cagr": 0.030827890379547807,
+        "annual_vol": 0.03933215605377809,
+        "sharpe": 0.7916718761293807,
+        "max_drawdown": -0.08223276264451329,
+        "beta": 0.19229123079941432,
+        "alpha_annual": 0.0006287839691626297,
+        "alpha_t": 0.09567239290503186,
+        "avg_long_exposure": 0.20985470637435977,
+        "avg_short_exposure": 0.0,
+        "trades": {
+          "n": 244,
+          "win_rate": 0.5614754098360656,
+          "mean_pnl_bps": 323.4453415846666,
+          "t": 2.3877330010255164,
+          "mean_excess_bps": -13.801879049955842,
+          "excess_t": -0.1823958575450702,
+          "weeks": 59,
+          "median_pnl_bps": 108.56321031371685,
+          "best_pnl_bps": 12362.12900614126,
+          "worst_pnl_bps": -6899.6653313492425,
+          "mean_holding_days": 52.40983606557377,
+          "total_pnl": 165042.943316938
+        }
+      },
+      "holdout": {
+        "start": "2021-01-04",
+        "end": "2026-12-24",
+        "sessions": 1502,
+        "cagr": 0.0358090952287331,
+        "annual_vol": 0.03374524010913477,
+        "sharpe": 1.0595386761582082,
+        "max_drawdown": -0.055265534298459484,
+        "beta": 0.1475623027567679,
+        "alpha_annual": 0.014753375954015763,
+        "alpha_t": 1.5740019069566864,
+        "avg_long_exposure": 0.20788201430224432,
+        "avg_short_exposure": 0.0,
+        "trades": {
+          "n": 299,
+          "win_rate": 0.5317725752508361,
+          "mean_pnl_bps": 348.61636260838907,
+          "t": 3.0666061528269926,
+          "mean_excess_bps": 74.28500722151492,
+          "excess_t": 0.7805884350391284,
+          "weeks": 70,
+          "median_pnl_bps": 54.87727874230019,
+          "best_pnl_bps": 14883.842251393902,
+          "worst_pnl_bps": -4518.061921928046,
+          "mean_holding_days": 48.54849498327759,
+          "total_pnl": 261153.52759978818
+        }
+      }
+    },
+    {
+      "params": {
+        "skip_days": 21.0,
+        "sector_neutral": 1.0,
+        "long_only": 1.0,
+        "lookback_days": 126.0,
+        "names_per_side": 20.0
+      },
+      "in_sample": {
+        "start": "2016-01-04",
+        "end": "2020-12-31",
+        "sessions": 1259,
+        "cagr": 0.06931796239842658,
+        "annual_vol": 0.07880030792988783,
+        "sharpe": 0.890138601653432,
+        "max_drawdown": -0.1652947806349605,
+        "beta": 0.401189907842523,
+        "alpha_annual": 0.006489463915125035,
+        "alpha_t": 0.6516428017259704,
+        "avg_long_exposure": 0.4217796876204221,
+        "avg_short_exposure": 0.0,
+        "trades": {
+          "n": 407,
+          "win_rate": 0.6117936117936118,
+          "mean_pnl_bps": 430.7208539429551,
+          "t": 4.425777116604683,
+          "mean_excess_bps": 36.21143051914448,
+          "excess_t": 0.6202598206942133,
+          "weeks": 60,
+          "median_pnl_bps": 190.52120832357966,
+          "best_pnl_bps": 12362.12900614126,
+          "worst_pnl_bps": -6899.6653313492425,
+          "mean_holding_days": 62.63390663390663,
+          "total_pnl": 398681.4174910021
+        }
+      },
+      "holdout": {
+        "start": "2021-01-04",
+        "end": "2026-12-24",
+        "sessions": 1502,
+        "cagr": 0.06350003322532083,
+        "annual_vol": 0.06289374378448258,
+        "sharpe": 1.0104419468495234,
+        "max_drawdown": -0.09302414710067919,
+        "beta": 0.3023963679671253,
+        "alpha_annual": 0.0205135402784085,
+        "alpha_t": 1.362156031430289,
+        "avg_long_exposure": 0.4216083525365868,
+        "avg_short_exposure": 0.0,
+        "trades": {
+          "n": 487,
+          "win_rate": 0.5646817248459959,
+          "mean_pnl_bps": 372.0623704340714,
+          "t": 3.655872344059419,
+          "mean_excess_bps": 32.66553472770323,
+          "excess_t": 0.43317919628184065,
+          "weeks": 71,
+          "median_pnl_bps": 147.6995759553268,
+          "best_pnl_bps": 12095.406926349015,
+          "worst_pnl_bps": -3705.9885272895176,
+          "mean_holding_days": 59.02669404517454,
+          "total_pnl": 581957.8651218427
+        }
+      }
+    },
+    {
+      "params": {
+        "skip_days": 21.0,
+        "sector_neutral": 1.0,
+        "long_only": 1.0,
+        "lookback_days": 252.0,
+        "names_per_side": 10.0
+      },
+      "in_sample": {
+        "start": "2016-01-04",
+        "end": "2020-12-31",
+        "sessions": 1259,
+        "cagr": 0.02952118780649271,
+        "annual_vol": 0.04074888139565147,
+        "sharpe": 0.7344027407082105,
+        "max_drawdown": -0.07372024066179095,
+        "beta": 0.19927769922178237,
+        "alpha_annual": -0.0016917770989793013,
+        "alpha_t": -0.25778363115057773,
+        "avg_long_exposure": 0.21366670395443307,
+        "avg_short_exposure": 0.0,
+        "trades": {
+          "n": 187,
+          "win_rate": 0.5989304812834224,
+          "mean_pnl_bps": 402.0204476905386,
+          "t": 3.3053850335118513,
+          "mean_excess_bps": -49.04641656509588,
+          "excess_t": -0.5584609118323388,
+          "weeks": 60,
+          "median_pnl_bps": 225.41739651645852,
+          "best_pnl_bps": 10541.295070527607,
+          "worst_pnl_bps": -2118.0997521004783,
+          "mean_holding_days": 69.90374331550802,
+          "total_pnl": 158307.20212512987
+        }
+      },
+      "holdout": {
+        "start": "2021-01-04",
+        "end": "2026-12-24",
+        "sessions": 1502,
+        "cagr": 0.02495259498535507,
+        "annual_vol": 0.03940096136158044,
+        "sharpe": 0.6452506168237248,
+        "max_drawdown": -0.06924049284998401,
+        "beta": 0.18075298814887475,
+        "alpha_annual": -0.00030120223859568567,
+        "alpha_t": -0.028818662289804883,
+        "avg_long_exposure": 0.2220868253845354,
+        "avg_short_exposure": 0.0,
+        "trades": {
+          "n": 181,
+          "win_rate": 0.48066298342541436,
+          "mean_pnl_bps": 423.07208523685637,
+          "t": 2.557180212809753,
+          "mean_excess_bps": -17.81811721239752,
+          "excess_t": -0.1314061229188719,
+          "weeks": 66,
+          "median_pnl_bps": -29.33035668107209,
+          "best_pnl_bps": 16321.138345484085,
+          "worst_pnl_bps": -2132.7583048416145,
+          "mean_holding_days": 77.71270718232044,
+          "total_pnl": 184434.79000264246
+        }
+      }
+    },
+    {
+      "params": {
+        "skip_days": 21.0,
+        "sector_neutral": 1.0,
+        "long_only": 1.0,
+        "lookback_days": 252.0,
+        "names_per_side": 20.0
+      },
+      "in_sample": {
+        "start": "2016-01-04",
+        "end": "2020-12-31",
+        "sessions": 1259,
+        "cagr": 0.06501656032959535,
+        "annual_vol": 0.08042435643223964,
+        "sharpe": 0.823619251942083,
+        "max_drawdown": -0.15807770433256219,
+        "beta": 0.4062925455775129,
+        "alpha_annual": 0.0017757198130519821,
+        "alpha_t": 0.1695592642017734,
+        "avg_long_exposure": 0.43297821608724646,
+        "avg_short_exposure": 0.0,
+        "trades": {
+          "n": 255,
+          "win_rate": 0.615686274509804,
+          "mean_pnl_bps": 676.1213918631935,
+          "t": 4.464601031713465,
+          "mean_excess_bps": -15.98618000997302,
+          "excess_t": -0.14568911195631598,
+          "weeks": 60,
+          "median_pnl_bps": 370.6887285998528,
+          "best_pnl_bps": 10403.283584516774,
+          "worst_pnl_bps": -3717.4274865922007,
+          "mean_holding_days": 103.70196078431373,
+          "total_pnl": 388617.9364098101
+        }
+      },
+      "holdout": {
+        "start": "2021-01-04",
+        "end": "2026-12-24",
+        "sessions": 1502,
+        "cagr": 0.052094995809413014,
+        "annual_vol": 0.06774329395978634,
+        "sharpe": 0.7835913401565043,
+        "max_drawdown": -0.09721203048250715,
+        "beta": 0.34041498927841374,
+        "alpha_annual": 0.004635326069275688,
+        "alpha_t": 0.3044885561594405,
+        "avg_long_exposure": 0.44345258693115147,
+        "avg_short_exposure": 0.0,
+        "trades": {
+          "n": 343,
+          "win_rate": 0.5451895043731778,
+          "mean_pnl_bps": 425.37045982157974,
+          "t": 2.264612229802878,
+          "mean_excess_bps": -21.297111233330163,
+          "excess_t": -0.15524127527375176,
+          "weeks": 70,
+          "median_pnl_bps": 79.9916387864652,
+          "best_pnl_bps": 35316.529709821116,
+          "worst_pnl_bps": -3030.6627911936125,
+          "mean_holding_days": 79.26239067055394,
+          "total_pnl": 433685.4482937367
+        }
+      }
+    }
+  ],
+  "test": {
+    "index": 17,
+    "metric": "holdout alpha t-statistic against the benchmark, one-sided",
+    "alpha_t": 1.362156031430289,
+    "p_value": 0.08657432424356273,
+    "level": 6.121202719806968e-05,
+    "discovery": false,
+    "cost_stress": {
+      "cost_multiplier": 3.0,
+      "alpha_annual": 0.018471650277229332,
+      "alpha_t": 1.227088626792901,
+      "cagr": 0.06133285616249662,
+      "mean_pnl_bps": 359.62335563989313
+    },
+    "verdict": "rejected"
+  }
+}

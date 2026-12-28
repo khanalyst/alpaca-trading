@@ -2,7 +2,7 @@
 
 A daily-bar, long and short paper-trading book for US ETFs and large-cap stocks on an Alpaca **paper** account. It decides once per session, about 16 minutes before the close, sends one net order per symbol, and journals every decision, order, fill and skipped trade.
 
-The job of this build is a working, audited trading loop with measured costs. Performance figures are not kept in this document: each edge has its own results file, see [Edge results](#edge-results).
+The job of this build is a working, audited trading loop with measured costs. Performance figures are not kept in this document: each edge has its own results file, see [Edge results](#edge-results), and new rules are tested in the [Research loop](#research-loop).
 
 ## How a session runs
 
@@ -56,6 +56,53 @@ How to read a results file:
 - The back-test decides and fills on the same closing price. Live, the decision comes 16 minutes earlier. The fidelity report measures that gap.
 - A t-statistic below about 2 in absolute value means the figure is not distinguishable from zero.
 
+## Research loop
+
+The book holds four rule types from one family (short-term mean reversion). The research loop is how a new rule, or a variant of an old one, earns a place without being picked because it looked best after the fact. Results live in [`research/`](research/), never in this document.
+
+A **grid** is one question written down before it is run: a rule template, its instruments, a handful of parameter variants and two date windows. Grid files are in `research/grids/`. A sweep does four things in a fixed order:
+
+1. It back-tests every variant alone, through the same sleeves, planner and cost model as the trader.
+2. It chooses one variant on the **in-sample** window only (the highest alpha t-statistic against SPY among variants with enough trades).
+3. It tests that one variant on the **holdout** window, which played no part in the choice.
+4. It charges the test to a false-discovery budget of 5% (LORD++) and appends it to `research/ledger.jsonl`, whatever the outcome.
+
+So a grid costs one budgeted test however many variants it holds, and a grid that was tested once is refused a second time. Verdicts: **confirmed** beat its budget level; **candidate** did not, but alpha has a t-statistic of at least 1 in both windows and stays positive at three times the cost; **rejected** is the rest. A candidate is an argument for a quarter-size paper sleeve, where live results judge it. Nothing in the loop changes `config.yaml` or the running book: you decide.
+
+```bash
+python -m book research templates
+```
+
+```bash
+python -m book research check research/grids/*.yaml
+```
+
+```bash
+python -m book research look research/grids/03_multi_asset_trend_follow.yaml
+```
+
+```bash
+python -m book research sweep research/grids/my_new_grid.yaml
+```
+
+`templates` lists the rules a grid may use and the range of every parameter. `check` validates grid files. `look` runs the in-sample window only and records nothing, so you can shape an idea without spending its holdout. `sweep` runs the test and writes `research/results/<id>.json` (the specification, every variant in both windows, the choice and the test) and [`research/SUMMARY.md`](research/SUMMARY.md).
+
+Rule templates: `dip_buy`, `rally_fade`, `weak_close`, `down_streak`, `trend_follow`, `breakout`, `breakdown`, `turn_of_month`, `xs_reversal` and `xs_momentum`. Each is an ordinary sleeve kind, so a variant that passes can go into `config.yaml` exactly as tested. ETF grids choose on 2003 to 2015 and test from 2016. Stock grids use `universe/stocks_2016.csv` (the large caps of January 2016, so that today's winners are not picked in hindsight), choose on 2016 to 2020 and test from 2021. A grid may add other ETFs (bonds, gold, commodities, international) to the sector-ETF group.
+
+The model can propose grids:
+
+```bash
+python -m book.analyst grids propose
+```
+
+It needs `llm.enabled` and `llm.hypothesis_proposals` in `config.yaml` and the model key, and it runs from a checkout. The model sees the templates and the verdict of every earlier test, and returns up to five grids. It can only pick from the templates and stay inside their ranges, it cannot choose the windows, and nothing it proposes is run: each proposal is a file in `research/proposed/` for you to read and then sweep, or delete.
+
+How to read the results:
+
+- The budget is strict. With a handful of earlier tests, a new one needs a t-statistic above 3 to be confirmed.
+- Alpha against SPY is the test because that is how the book is scored. A long rule can make money on every trade and still show no alpha: it earned market exposure.
+- The holdout wears out. Every grid reuses the same recent years, and each result you read shapes the next idea. The paper book's own record is the only test that stays clean.
+
 ## Three services, three trust zones
 
 | Service | Holds | Can do |
@@ -73,7 +120,7 @@ What the analyst produces for each session under `reports/<date>/` in its own da
 - `triage.md`: warnings and errors grouped by cause, with the operator action.
 - `event_risk.json`: for each entry, whether the model would have vetoed it on the news. Observe only. `event-risk-study` compares vetoed and other trades once enough have closed; blocking is not implemented.
 
-The research registry (`python -m book.analyst hypotheses ...`) holds pre-registered hypotheses and charges each test to a false-discovery budget before it runs.
+The analyst has two research routes. `python -m book.analyst grids propose` asks the model for research grids built from the rule templates (see [Research loop](#research-loop)); a person reviews each one before it is run. The registry (`python -m book.analyst hypotheses ...`) holds pre-registered hypotheses for ideas the templates cannot express, such as event and text signals, and charges each test to a false-discovery budget before it runs.
 
 This build trades paper only. `mode` must be `paper`, the adapter always builds a paper client and checks the endpoint, and no live path exists in the code.
 
@@ -181,10 +228,11 @@ Without Docker: `pip install -r requirements.lock.txt`, export `ALPACA_SECRETS_F
 | `alert-test` | Test every alert channel |
 | `backtest --start D --end D [--cost-multiplier X] [--measured-costs] [--cache-dir DIR]` | Back-test the configured book on public daily data (cache: `<runtime>/cache`); `--measured-costs` uses the one-way costs measured from the journal's fills (`report costs`) in place of the assumptions |
 | `edges --start D --end D [--cost-multiplier X] [--cache-dir DIR] [--out DIR] [--refresh]` | Back-test every sleeve alone, plus the book as configured and with every sleeve on; write one results file per edge and `SUMMARY.md` into `edges/` |
+| `research templates \| check GRID... \| look GRID... \| sweep GRID... \| summary [--dir DIR] [--cache-dir DIR] [--refresh]` | The research loop: list the rule templates, validate grid files, run a grid in-sample only, or choose in-sample, test the holdout once and record the test in `research/` |
 | `replay --start D --end D [--cache-dir DIR] [--store-dir DIR]` | Run the live cycles over history in the simulator (journal: `<runtime>/replay/<start>_<end>`) |
 | `report fidelity\|performance\|evaluate\|costs [--out F]` | Reports from the journal; all four work without broker keys (fidelity then uses the sessions the journal knows) |
 
-Analyst: `python -m book.analyst serve | run --date D [--job J] [--force] | verify-audit | budget | event-risk-study | hypotheses ...`.
+Analyst: `python -m book.analyst serve | run --date D [--job J] [--force] | verify-audit | budget | event-risk-study | grids propose | hypotheses ...`.
 
 ## How the book is scored
 
@@ -209,14 +257,16 @@ book/              the package
   portfolio.py                          sizing, caps, netting, fill attribution
   backtest.py, stats.py, public_data.py research
   edges.py                              per-edge simulation and results files
+  research.py                           rule templates, grids, budgeted holdout tests
   alpaca.py, sim.py                     broker adapter and simulator
   store.py                              SQLite journal
   execution.py, risk.py, runner.py      orders, risk state, the daily cycles
   outbox.py, costs.py, report.py        packets, cost measurement, reports
   alerts.py, watchdog.py, cli.py        alerting and the command line
   analyst/                              the model-backed analyst service
-config.yaml, universe/stocks.csv
+config.yaml, universe/stocks.csv        the traded universe; universe/stocks_2016.csv is for research
 edges/                                  generated results, one file per edge (python -m book edges)
+research/                               grid files, the test ledger and results (python -m book research)
 compose.yaml, Dockerfile, deploy/       deployment and secret templates
 requirements.txt                        direct dependencies, from which the lock is resolved
 requirements.lock.txt                   the full pinned set that the image, CI and pip install

@@ -1,0 +1,16 @@
+id: multi_asset_trend_follow
+title: Trend following across equity, bond, gold and commodity ETFs
+rationale: Time-series momentum is the best documented family the book does not hold (Moskowitz, Ooi and
+  Pedersen 2012). It should earn most when equities fall for months, which is when the dip-buy sleeves
+  lose.
+kind: trend_follow
+groups: [index_etf, sector_etf]
+size_multiplier: 0.2
+universe:
+  extra_etfs: {TLT: Treasuries long, IEF: Treasuries medium, LQD: Corporate bonds, GLD: Gold, DBC: Commodities,
+    EFA: Developed ex US, EEM: Emerging markets, VNQ: Real estate}
+grid:
+  lookback_days: [63, 126, 252]
+  trend_sma: [100, 200]
+in_sample: ['2003-01-02', '2015-12-31']
+holdout: ['2016-01-04', '2026-12-24']

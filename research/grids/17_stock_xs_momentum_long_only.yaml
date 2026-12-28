@@ -1,0 +1,12 @@
+id: stock_xs_momentum_long_only
+title: Monthly stock momentum, long the strongest only
+rationale: The long leg of stock momentum alone, for a book that keeps single-stock shorts switched off.
+kind: xs_momentum
+groups: [stock]
+size_multiplier: 0.5
+fixed: {skip_days: 21, sector_neutral: 1, long_only: 1}
+grid:
+  lookback_days: [126, 252]
+  names_per_side: [10, 20]
+in_sample: ['2016-01-04', '2020-12-31']
+holdout: ['2021-01-04', '2026-12-24']

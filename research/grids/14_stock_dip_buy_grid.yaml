@@ -1,0 +1,13 @@
+id: stock_dip_buy_grid
+title: 'Stock dip buy: threshold and exit variants'
+rationale: The same neighbours as the ETF dip-buy grid, on the 2016-vintage stock list so that today's
+  winners are not picked in hindsight.
+kind: dip_buy
+groups: [stock]
+size_multiplier: 0.25
+fixed: {rsi_period: 2, trend_sma: 200, max_hold_days: 10}
+grid:
+  rsi_below: [5, 10, 15]
+  exit_sma: [5, 10]
+in_sample: ['2016-01-04', '2020-12-31']
+holdout: ['2021-01-04', '2026-12-24']

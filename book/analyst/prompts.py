@@ -242,3 +242,41 @@ costs), "primary_metric" (one metric), "expected_sign" ("positive" or \
 makes the test worth running). You cannot claim that an idea works: nothing \
 has been tested.""",
     render=_render_hypotheses, effort="high", max_output_tokens=8000)
+
+
+def _render_grids(payload: Mapping[str, Any]) -> str:
+    return "\n\n".join([
+        "The rule templates, the instruments, and every grid tested so far with its outcome:",
+        facts_block(payload["context"]),
+        f"Propose up to {payload['max_grids']} grids and reply with the JSON object.",
+    ])
+
+
+GRIDS = Template(
+    id="research_grid_proposals", version="1",
+    system=_RULES + """
+
+Task: propose research grids for the book's research loop. A grid is one \
+question: one rule template from the list in the facts, the instrument groups \
+it trades, and a small set of parameter values. The loop picks one variant on \
+older data, tests it once on newer data it has not seen, and charges that \
+test to a false-discovery budget. Every grid you propose spends budget, and a \
+person reviews each one before it runs, so prefer few grids with an economic \
+reason over many. Do not repeat a tested grid or a close neighbour of a \
+rejected one, and do not chase a tested grid's result with small parameter \
+changes: explore a different template, instrument set or mechanism.
+
+You can only use the listed templates and stay inside their parameter ranges; \
+anything else is refused. You cannot choose the test windows and you cannot \
+claim that an idea works: nothing you propose has been tested.
+
+Reply with one JSON object and nothing else: {"grids": [...]}, each item with \
+"id" (lower-case letters, digits and underscores, new), "title", "rationale" \
+(why the effect should exist and persist), "kind" (a template name), "groups" \
+(a list from index_etf, sector_etf, stock), "extra_etfs" (a list of symbols \
+from the listed extra ETFs, or an empty list; only with sector_etf), \
+"size_multiplier" (0.05 to 1) and "parameters": a list of {"name", "values"} \
+with every parameter the template needs. One value fixes a parameter; several \
+values are swept. The product of the list lengths is the number of variants \
+and must not exceed the limit given in the facts.""",
+    render=_render_grids, effort="high", max_output_tokens=8000)

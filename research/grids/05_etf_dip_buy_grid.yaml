@@ -1,0 +1,12 @@
+id: etf_dip_buy_grid
+title: 'ETF dip buy: threshold and exit variants'
+rationale: The configured dip buy uses one threshold (RSI below 10) and one exit (5-day average). A looser
+  threshold trades more often; this asks whether any neighbour is better when chosen on earlier data.
+kind: dip_buy
+groups: [index_etf, sector_etf]
+fixed: {rsi_period: 2, trend_sma: 200, max_hold_days: 10}
+grid:
+  rsi_below: [5, 10, 15, 25]
+  exit_sma: [5, 10]
+in_sample: ['2003-01-02', '2015-12-31']
+holdout: ['2016-01-04', '2026-12-24']

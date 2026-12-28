@@ -155,6 +155,7 @@ Enable it with `llm.enabled: true` and the `analyst` profile. It runs each job o
 | `budget` | Today's token and cost use against the limits in `config.yaml` |
 | `verify-audit` | Check the hash chains of the audit log and the registry |
 | `event-risk-study` | Compare trades the model would have vetoed with the rest |
+| `grids propose [--research-dir DIR]` | Ask the model for up to five research grids built from the rule templates; writes them to `research/proposed/` for review and tests nothing. Run it from a checkout (`python -m book.analyst grids propose`), where the `research/` folder is |
 | `hypotheses list\|show\|add\|propose\|register\|record-result\|withdraw\|summary` | The pre-registration registry |
 
 When the model is off, over budget or failing, the digest still arrives with its deterministic section.

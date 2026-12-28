@@ -1,0 +1,12 @@
+id: etf_breakdown_short
+title: Shorting new lows in equity ETFs
+rationale: 'The short-side mirror of the breakout rule: a trend-following short that should trade in bear
+  markets, where the book has almost no short exposure.'
+kind: breakdown
+groups: [index_etf, sector_etf]
+size_multiplier: 0.25
+grid:
+  entry_days: [55, 100]
+  exit_days: [10, 20]
+in_sample: ['2003-01-02', '2015-12-31']
+holdout: ['2016-01-04', '2026-12-24']

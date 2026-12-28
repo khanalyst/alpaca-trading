@@ -1,0 +1,10 @@
+id: ref_index_rally_fade_pre2016
+title: The configured index short on 2003 to 2015
+rationale: index_rally_fade has 97 trades in 2016 to 2026, too few to judge. The earlier years hold two
+  bear markets and are a clean test of the configured parameters.
+origin: baseline
+kind: rally_fade
+groups: [index_etf]
+size_multiplier: 0.25
+fixed: {rsi_period: 2, trend_sma: 200, max_hold_days: 10, rsi_above: 90, exit_sma: 5}
+holdout: ['2003-01-02', '2015-12-31']

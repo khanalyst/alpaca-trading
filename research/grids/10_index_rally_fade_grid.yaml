@@ -1,0 +1,13 @@
+id: index_rally_fade_grid
+title: 'Index short: threshold and trend-filter variants'
+rationale: Looser thresholds and a shorter trend filter would raise the trade count of the index short.
+  Chosen on 2003 to 2015, tested on 2016 to 2026.
+kind: rally_fade
+groups: [index_etf]
+size_multiplier: 0.25
+fixed: {rsi_period: 2, exit_sma: 5, max_hold_days: 10}
+grid:
+  rsi_above: [80, 85, 90, 95]
+  trend_sma: [100, 200]
+in_sample: ['2003-01-02', '2015-12-31']
+holdout: ['2016-01-04', '2026-12-24']

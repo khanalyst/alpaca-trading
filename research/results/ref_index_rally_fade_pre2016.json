@@ -1,0 +1,145 @@
+{
+  "id": "ref_index_rally_fade_pre2016",
+  "title": "The configured index short on 2003 to 2015",
+  "rationale": "index_rally_fade has 97 trades in 2016 to 2026, too few to judge. The earlier years hold two bear markets and are a clean test of the configured parameters.",
+  "origin": "baseline",
+  "generated_at": "2026-12-28T19:30:31Z",
+  "code_version": "fbcfce9+working-tree",
+  "spec": {
+    "id": "ref_index_rally_fade_pre2016",
+    "title": "The configured index short on 2003 to 2015",
+    "rationale": "index_rally_fade has 97 trades in 2016 to 2026, too few to judge. The earlier years hold two bear markets and are a clean test of the configured parameters.",
+    "origin": "baseline",
+    "kind": "rally_fade",
+    "groups": [
+      "index_etf"
+    ],
+    "size_multiplier": 0.25,
+    "fixed": {
+      "rsi_period": 2,
+      "trend_sma": 200,
+      "max_hold_days": 10,
+      "rsi_above": 90,
+      "exit_sma": 5
+    },
+    "holdout": [
+      "2003-01-02",
+      "2015-12-31"
+    ]
+  },
+  "spec_sha256": "182e7fe188ce859657b64a0d164f0d37f159ec6718f4fb95ece70b52a2013aa7",
+  "simulation": {
+    "kind": "rally_fade",
+    "side": "short",
+    "groups": [
+      "index_etf"
+    ],
+    "symbols": [
+      "DIA",
+      "IWM",
+      "QQQ",
+      "SPY"
+    ],
+    "symbols_with_data": 4,
+    "in_sample": null,
+    "holdout": [
+      "2003-01-02",
+      "2015-12-31"
+    ],
+    "fills": "at the session close, worsened by the one-way cost",
+    "one_way_cost_bps": {
+      "index_etf": 2.0,
+      "sector_etf": 2.0,
+      "stock": 3.0
+    },
+    "initial_equity": 1000000.0,
+    "size_multiplier": 0.25,
+    "benchmark": "SPY",
+    "portfolio": {
+      "sizes": {
+        "index_etf": 0.1,
+        "sector_etf": 0.1,
+        "stock_long": 0.04,
+        "stock_short": 0.03
+      },
+      "caps": {
+        "index_etf_gross": 0.3,
+        "sector_etf_gross": 0.4,
+        "per_stock_sector_gross": 0.15,
+        "per_symbol_gross": 0.1,
+        "long_gross": 0.6,
+        "short_gross": 0.3,
+        "gross": 0.8,
+        "max_positions": 40
+      },
+      "min_order_notional": 200.0
+    }
+  },
+  "selection": {
+    "rule": "fixed variant, no selection",
+    "selected": 0,
+    "selected_params": {
+      "rsi_period": 2.0,
+      "trend_sma": 200.0,
+      "max_hold_days": 10.0,
+      "rsi_above": 90.0,
+      "exit_sma": 5.0
+    },
+    "variants_positive_in_sample": null
+  },
+  "variants": [
+    {
+      "params": {
+        "rsi_period": 2.0,
+        "trend_sma": 200.0,
+        "max_hold_days": 10.0,
+        "rsi_above": 90.0,
+        "exit_sma": 5.0
+      },
+      "holdout": {
+        "start": "2003-01-02",
+        "end": "2015-12-31",
+        "sessions": 3273,
+        "cagr": 0.0015943866983949562,
+        "annual_vol": 0.004251489905899212,
+        "sharpe": 0.37684252675829705,
+        "max_drawdown": -0.005571073974752649,
+        "beta": -0.0061411376109922824,
+        "alpha_annual": 0.0022328407979175604,
+        "alpha_t": 1.998535988885499,
+        "avg_long_exposure": 0.0,
+        "avg_short_exposure": 0.003889790295891436,
+        "trades": {
+          "n": 122,
+          "win_rate": 0.5819672131147541,
+          "mean_pnl_bps": 68.19870226410995,
+          "t": 1.9580128635894167,
+          "mean_excess_bps": -0.9058382767072761,
+          "excess_t": -0.11714931258590403,
+          "weeks": 59,
+          "median_pnl_bps": 49.74437659499842,
+          "best_pnl_bps": 1031.1851356163427,
+          "worst_pnl_bps": -632.2641715289091,
+          "mean_holding_days": 4.131147540983607,
+          "total_pnl": 20907.109880300326
+        }
+      }
+    }
+  ],
+  "test": {
+    "index": 9,
+    "metric": "holdout alpha t-statistic against the benchmark, one-sided",
+    "alpha_t": 1.998535988885499,
+    "p_value": 0.02282929112834539,
+    "level": 0.00010962081960412046,
+    "discovery": false,
+    "cost_stress": {
+      "cost_multiplier": 3.0,
+      "alpha_annual": 0.002045804210149501,
+      "alpha_t": 1.8491405769544458,
+      "cagr": 0.0014073944589956255,
+      "mean_pnl_bps": 60.25008082351
+    },
+    "verdict": "candidate"
+  }
+}

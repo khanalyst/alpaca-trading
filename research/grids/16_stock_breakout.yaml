@@ -1,0 +1,11 @@
+id: stock_breakout
+title: Channel breakouts in single stocks
+rationale: New highs in single stocks, including the 52-week high (George and Hwang 2004).
+kind: breakout
+groups: [stock]
+size_multiplier: 0.15
+grid:
+  entry_days: [55, 100, 252]
+  exit_days: [20, 50]
+in_sample: ['2016-01-04', '2020-12-31']
+holdout: ['2021-01-04', '2026-12-24']

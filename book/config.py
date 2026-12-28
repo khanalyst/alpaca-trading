@@ -23,7 +23,8 @@ class ConfigError(ValueError):
     """Raised for any invalid or inconsistent configuration."""
 
 
-SLEEVE_KINDS = ("dip_buy", "weak_close", "rally_fade", "xs_reversal")
+SLEEVE_KINDS = ("dip_buy", "weak_close", "rally_fade", "xs_reversal", "trend_follow", "breakout",
+                "breakdown", "down_streak", "turn_of_month", "xs_momentum")
 
 
 @dataclass(frozen=True)

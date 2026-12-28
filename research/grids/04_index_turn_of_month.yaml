@@ -1,0 +1,13 @@
+id: index_turn_of_month
+title: Holding index ETFs across the turn of the month
+rationale: Equity returns have clustered around month ends (Lakonishok and Smidt 1988; McConnell and Xu
+  2008), attributed to pay-day and fund flows. It needs no price signal, so it is independent of the other
+  sleeves.
+kind: turn_of_month
+groups: [index_etf]
+size_multiplier: 0.5
+grid:
+  enter_days_before_end: [1, 2, 3, 4]
+  exit_trading_day: [2, 3, 4]
+in_sample: ['2003-01-02', '2015-12-31']
+holdout: ['2016-01-04', '2026-12-24']

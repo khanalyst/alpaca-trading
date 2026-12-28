@@ -8,15 +8,24 @@ from __future__ import annotations
 
 from ..config import Config
 from .base import BaseSleeve
+from .calendar import TurnOfMonthSleeve
 from .ibs import IbsSleeve
 from .rsi import RsiSleeve
-from .xs_reversal import XsReversalSleeve
+from .streak import DownStreakSleeve
+from .trend import ChannelSleeve, TrendFollowSleeve
+from .xs_reversal import XsMomentumSleeve, XsReversalSleeve
 
 SLEEVE_CLASSES: dict[str, type[BaseSleeve]] = {
     "dip_buy": RsiSleeve,
     "rally_fade": RsiSleeve,
     "weak_close": IbsSleeve,
     "xs_reversal": XsReversalSleeve,
+    "trend_follow": TrendFollowSleeve,
+    "breakout": ChannelSleeve,
+    "breakdown": ChannelSleeve,
+    "down_streak": DownStreakSleeve,
+    "turn_of_month": TurnOfMonthSleeve,
+    "xs_momentum": XsMomentumSleeve,
 }
 
 

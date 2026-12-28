@@ -1,0 +1,9 @@
+id: ref_etf_dip_buy_pre2016
+title: The configured ETF dip buy on 2003 to 2015
+rationale: etf_dip_buy was chosen on 2016 to 2026. The thirteen years before that played no part in the
+  choice, so they are a clean test of the configured parameters.
+origin: baseline
+kind: dip_buy
+groups: [index_etf, sector_etf]
+fixed: {rsi_period: 2, trend_sma: 200, max_hold_days: 10, rsi_below: 10, exit_sma: 5}
+holdout: ['2003-01-02', '2015-12-31']

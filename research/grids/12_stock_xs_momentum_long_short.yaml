@@ -1,0 +1,13 @@
+id: stock_xs_momentum_long_short
+title: Monthly stock momentum, long the strongest and short the weakest
+rationale: The classic 12-1 momentum factor (Jegadeesh and Titman 1993), sector neutral, on the 2016-vintage
+  large-cap list.
+kind: xs_momentum
+groups: [stock]
+size_multiplier: 0.5
+fixed: {skip_days: 21, sector_neutral: 1, long_only: 0}
+grid:
+  lookback_days: [126, 252]
+  names_per_side: [10, 20]
+in_sample: ['2016-01-04', '2020-12-31']
+holdout: ['2021-01-04', '2026-12-24']

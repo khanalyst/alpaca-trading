@@ -1,0 +1,13 @@
+id: stock_xs_reversal_long_only
+title: Weekly stock reversal, long side only
+rationale: In the stored results the long leg of stock_xs_reversal makes money and the short leg loses
+  it. This tests the long leg alone.
+kind: xs_reversal
+groups: [stock]
+size_multiplier: 0.5
+fixed: {sector_neutral: 1, long_only: 1}
+grid:
+  lookback_days: [5, 10]
+  names_per_side: [10, 20]
+in_sample: ['2016-01-04', '2020-12-31']
+holdout: ['2021-01-04', '2026-12-24']

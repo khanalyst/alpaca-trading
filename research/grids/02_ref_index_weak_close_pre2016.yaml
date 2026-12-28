@@ -1,0 +1,8 @@
+id: ref_index_weak_close_pre2016
+title: The configured index weak close on 2003 to 2015
+rationale: index_weak_close was chosen on 2016 to 2026. Same clean test on the years before.
+origin: baseline
+kind: weak_close
+groups: [index_etf]
+fixed: {ibs_below: 0.2, max_hold_days: 1}
+holdout: ['2003-01-02', '2015-12-31']

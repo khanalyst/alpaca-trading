@@ -31,6 +31,7 @@ from .alpaca import (BrokerError, BrokerRejected, CredentialsError, PaperLockErr
                      load_credentials)
 from .backtest import run_backtest, summarise
 from . import edges as edge_results
+from . import research as research_loop
 from .config import Config, ConfigError, load_config, runtime_dir
 from .interfaces import Broker, MarketData, Notifier
 from .models import NEW_YORK, UTC, BrokerOrder, OrderRequest, RiskMode, Side, to_jsonable
@@ -658,6 +659,72 @@ def edges(args: argparse.Namespace, config: Config, env: Mapping[str, str]) -> i
     return 0
 
 
+def research(args: argparse.Namespace, config: Config, env: Mapping[str, str]) -> int:
+    """The research loop: rule templates, grid files, budgeted holdout tests."""
+    folder = Path(args.dir)
+    if args.action == "templates":
+        print(research_loop.templates_markdown())
+        return 0
+    if args.action == "summary":
+        print(research_loop.summary_markdown(folder))
+        return 0
+    if not args.grids:
+        raise UsageError(f"research {args.action} needs at least one grid file")
+    base = Path(_config_path(args, env)).resolve().parent
+    try:
+        grids = [research_loop.load_grid(path) for path in args.grids]
+        if len({grid.id for grid in grids}) != len(grids):
+            raise research_loop.ResearchError("two grid files share an id")
+        ledger = research_loop.Ledger(folder / research_loop.LEDGER_FILE)
+        if args.action == "check":
+            for grid in grids:
+                state = "already tested" if ledger.tested(grid.id) else "not tested yet"
+                print(f"{grid.id}: {grid.kind}, {len(grid.variants)} variant(s), "
+                      f"{len(research_loop.traded_symbols(config, grid, base))} symbols, "
+                      f"{state}")
+            print(f"Level of the next test: {ledger.next_level():.4f}")
+            return 0
+        if args.action == "sweep":
+            done = [grid.id for grid in grids if ledger.tested(grid.id)]
+            if done:
+                raise research_loop.ResearchError(
+                    f"already in the ledger: {', '.join(done)}. A holdout is tested once; "
+                    "a changed idea needs a new id.")
+        cache = Path(args.cache_dir) if args.cache_dir else (
+            runtime_dir(config, env, _config_path(args, env)) / "cache")
+        wanted = sorted({symbol for grid in grids
+                         for symbol in research_loop.symbols(config, grid, base)})
+        bars = (load_daily(wanted, cache, refresh=True) if args.refresh
+                else load_daily(wanted, cache))
+        print(f"Public daily data for {len(bars)} of {len(wanted)} symbols (cache {cache}).",
+              file=sys.stderr)
+        for grid in grids:
+            record = research_loop.sweep(config, grid, bars,
+                                         ledger if args.action == "sweep" else None, base=base)
+            chosen = record["selection"]["selected_params"]
+            if args.action == "look":
+                print(f"{grid.id}: in-sample only, nothing recorded. Chosen: "
+                      f"{research_loop._params(chosen)}")
+                for row in record["variants"]:
+                    stats = row["in_sample"]
+                    print(f"  {research_loop._params(row['params'])}: alpha "
+                          f"{research_loop._cell(stats.get('alpha_annual'), '{:.2f}', 100)}% "
+                          f"(t {research_loop._cell(stats.get('alpha_t'), '{:.2f}')}), "
+                          f"{stats['trades'].get('n', 0)} trades")
+                continue
+            research_loop.write_record(record, folder)
+            test = record["test"]
+            print(f"{grid.id}: test {test['index']}, holdout alpha t "
+                  f"{research_loop._cell(test['alpha_t'], '{:.2f}')}, p {test['p_value']:.4f} "
+                  f"against level {test['level']:.4f}: {test['verdict']}", file=sys.stderr)
+    except research_loop.ResearchError as exc:
+        raise UsageError(str(exc)) from exc
+    if args.action == "sweep":
+        research_loop.write_summary(folder)
+        print(research_loop.summary_markdown(folder))
+    return 0
+
+
 def replay(args: argparse.Namespace, config: Config, env: Mapping[str, str]) -> int:
     bars = _public_bars(args, config, env)
     folder = Path(args.store_dir) if args.store_dir else (
@@ -758,6 +825,18 @@ def build_parser() -> argparse.ArgumentParser:
         else:
             sub.add_argument("--store-dir", help="journal directory of the replay (default: "
                              "<runtime>/replay/<start>_<end>)")
+    sub = add("research", "Research loop: test rule variants against a false-discovery budget.")
+    sub.add_argument("action", choices=("templates", "check", "look", "sweep", "summary"),
+                     help="templates: the rules a grid may use; check: validate grid files; "
+                     "look: in-sample only, nothing recorded; sweep: choose in-sample, test the "
+                     "holdout once and record it; summary: print the results table")
+    sub.add_argument("grids", nargs="*", help="grid files (YAML or JSON)")
+    sub.add_argument("--dir", default="research",
+                     help="folder of the ledger and the results (default: research)")
+    sub.add_argument("--cache-dir", help="public data cache (default: <runtime>/cache); "
+                     "missing symbols are downloaded")
+    sub.add_argument("--refresh", action="store_true",
+                     help="download every symbol again instead of using the cache")
     sub = add("report", "Print a report from the journal.")
     sub.add_argument("kind", choices=("fidelity", "performance", "evaluate", "costs"))
     sub.add_argument("--out", help="write the Markdown to this file instead of printing it")
@@ -787,6 +866,8 @@ def _run(args: argparse.Namespace, env: Mapping[str, str], build: Callable[..., 
         raise UsageError(f"refused: {args.command} places orders on the paper account; repeat it "
                          f"with --confirm {CONFIRM_WORD}")
     config = load_config(_config_path(args, env))
+    if args.command == "research":
+        return research(args, config, env)
     if args.command in ("backtest", "edges", "replay"):
         if args.end < args.start:
             raise UsageError("--end is before --start")

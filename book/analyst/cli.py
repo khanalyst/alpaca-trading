@@ -50,6 +50,13 @@ def _parser() -> argparse.ArgumentParser:
     commands.add_parser("verify-audit", help="check the hash chains of the audit log and registry")
     commands.add_parser("budget", help="show today's token and cost usage against the limits")
     commands.add_parser("event-risk-study", help="compare would-veto and other closed trades")
+    grids = commands.add_parser("grids", help="research grids proposed by the model")
+    grid_actions = grids.add_subparsers(dest="action", required=True)
+    propose = grid_actions.add_parser(
+        "propose", help="ask the model for up to five grids built from the rule templates")
+    propose.add_argument("--research-dir", default="research",
+                         help="folder of the research ledger and results (default: research); "
+                         "proposals are written to its proposed/ folder")
     hypotheses = commands.add_parser("hypotheses", help="the pre-registration registry")
     actions = hypotheses.add_subparsers(dest="action", required=True)
     actions.add_parser("propose", help="ask the model for up to five proposals")
@@ -118,6 +125,25 @@ def _hypotheses(args: argparse.Namespace, config: Config, paths: AnalystPaths,
     return 0
 
 
+def _grids(args: argparse.Namespace, config: Config, paths: AnalystPaths,
+           env: Mapping[str, str]) -> int:
+    from .grids import propose_grids, write_proposals    # loads the research module
+
+    if not (config.llm.enabled and config.llm.hypothesis_proposals):
+        raise ValueError("proposals need llm.enabled and llm.hypothesis_proposals in the config")
+    gateway = build_gateway(config.llm, env, paths, _now)
+    if gateway is None:
+        raise ValueError("no LLM provider is available (see the log)")
+    book = [{"name": s.name, "kind": s.kind, "groups": [g.value for g in s.groups],
+             "status": s.status.value, "parameters": dict(s.params)} for s in config.sleeves]
+    proposals = propose_grids(gateway, args.research_dir, today=_now().date(), book=book)
+    for path in write_proposals(proposals, args.research_dir):
+        print(f"proposed: {path}")
+    print("Nothing was tested. Read each file, then run the ones you accept with "
+          "`python -m book research sweep <file>`; each run spends one budgeted test.")
+    return 0
+
+
 def _verify(paths: AnalystPaths) -> int:
     from .hypotheses import HypothesisRegistry
 
@@ -169,6 +195,8 @@ def main(argv: Sequence[str] | None = None, env: Mapping[str, str] = os.environ)
             return 0
         if args.command == "hypotheses":
             return _hypotheses(args, config, paths, env)
+        if args.command == "grids":
+            return _grids(args, config, paths, env)
         gateway = build_gateway(config.llm, env, paths, _now)
         notifier = build_notifier(env)
         if args.command == "serve":
