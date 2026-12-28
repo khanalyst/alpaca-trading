@@ -1,0 +1,332 @@
+{
+  "edge": "_book_as_configured",
+  "generated_at": "2026-12-28T18:30:40Z",
+  "code_version": "b8f9940",
+  "config_fingerprint": "664ac145967de523",
+  "configuration": {
+    "sleeves": [
+      "etf_dip_buy",
+      "index_weak_close",
+      "index_rally_fade",
+      "stock_dip_buy"
+    ]
+  },
+  "simulation": {
+    "mode": "the sleeves enabled in the configuration, together",
+    "start": "2016-01-04",
+    "end": "2026-12-24",
+    "data_source": "Yahoo Finance daily bars, adjusted for splits and dividends; the price and dollar-volume filters use reconstructed traded prices",
+    "data_through": "2026-12-28",
+    "fills": "at the session close, worsened by the one-way cost",
+    "one_way_cost_bps": {
+      "index_etf": 2.0,
+      "sector_etf": 2.0,
+      "stock": 3.0
+    },
+    "cost_multiplier": 1.0,
+    "initial_equity": 100000.0,
+    "benchmark": "SPY",
+    "universe": {
+      "symbols_configured": 114,
+      "symbols_with_data": 114,
+      "by_group": {
+        "index_etf": 4,
+        "sector_etf": 9,
+        "stock": 101
+      },
+      "filters": {
+        "min_price": 10.0,
+        "min_dollar_volume_20d": 100000000.0,
+        "min_history_bars": 260
+      }
+    },
+    "portfolio": {
+      "sizes": {
+        "index_etf": 0.1,
+        "sector_etf": 0.1,
+        "stock_long": 0.04,
+        "stock_short": 0.03
+      },
+      "caps": {
+        "index_etf_gross": 0.3,
+        "sector_etf_gross": 0.4,
+        "per_stock_sector_gross": 0.15,
+        "per_symbol_gross": 0.1,
+        "long_gross": 0.6,
+        "short_gross": 0.3,
+        "gross": 0.8,
+        "max_positions": 40
+      },
+      "min_order_notional": 200.0
+    },
+    "catastrophe_exit": {
+      "index_etf": null,
+      "sector_etf": null,
+      "stock_long": 0.15,
+      "stock_short": 0.15
+    },
+    "risk_stops": "not applied in the back-test (daily loss stop and drawdown pause act only in the live runner)"
+  },
+  "results": {
+    "equity": {
+      "sessions": 2761,
+      "final_equity": 165002.0963915951,
+      "cagr": 0.046768249715767096,
+      "annual_vol": 0.05932592636661283,
+      "sharpe": 0.8001469024416465,
+      "max_drawdown": -0.09221291657716779,
+      "worst_year": 2018,
+      "worst_year_return": -0.048930773719135234,
+      "beta": 0.22433802812311252,
+      "alpha_annual": 0.013869943871960217,
+      "alpha_t": 0.996290446478411,
+      "trades_per_year": 723.1423397319812,
+      "avg_long_exposure": 0.23700747825582777,
+      "avg_short_exposure": 0.0037225621763710306,
+      "avg_gross_exposure": 0.24073004043219884
+    },
+    "trades": {
+      "n": 7923,
+      "win_rate": 0.6486179477470655,
+      "mean_pnl_bps": 22.509263308233887,
+      "t": 3.5587079525549985,
+      "mean_excess_bps": -0.9371919444443841,
+      "excess_t": -0.21251449855405358,
+      "weeks": 566,
+      "median_pnl_bps": 59.382149333688794,
+      "best_pnl_bps": 2424.6466744482077,
+      "worst_pnl_bps": -2972.474072082926,
+      "mean_holding_days": 3.57352013126341,
+      "total_pnl": 65221.4978028925
+    },
+    "by_sleeve": {
+      "etf_dip_buy": {
+        "n": 860,
+        "win_rate": 0.6906976744186046,
+        "mean_pnl_bps": 27.355996331582077,
+        "t": 2.8720689519491813,
+        "mean_excess_bps": -3.482846605615714,
+        "excess_t": -0.562967922424834,
+        "weeks": 336,
+        "median_pnl_bps": 60.508843168519675,
+        "best_pnl_bps": 504.05543740963844,
+        "worst_pnl_bps": -1140.9841372919184,
+        "mean_holding_days": 3.7162790697674417,
+        "total_pnl": 31433.93450795218
+      },
+      "index_rally_fade": {
+        "n": 95,
+        "win_rate": 0.6421052631578947,
+        "mean_pnl_bps": 45.95272288610027,
+        "t": 1.0184776672449605,
+        "mean_excess_bps": 11.314363994824024,
+        "excess_t": 1.1121758512256814,
+        "weeks": 50,
+        "median_pnl_bps": 65.10293815554013,
+        "best_pnl_bps": 865.2792141401889,
+        "worst_pnl_bps": -994.8826861967231,
+        "mean_holding_days": 4.273684210526316,
+        "total_pnl": 1163.450343753063
+      },
+      "index_weak_close": {
+        "n": 1055,
+        "win_rate": 0.5592417061611374,
+        "mean_pnl_bps": 14.441374493769707,
+        "t": 1.9882028604747732,
+        "mean_excess_bps": -0.9999720898601964,
+        "excess_t": -0.5909463265797534,
+        "weeks": 405,
+        "median_pnl_bps": 11.675052116297824,
+        "best_pnl_bps": 1195.8278052966255,
+        "worst_pnl_bps": -1034.9858202676833,
+        "mean_holding_days": 1.2208530805687203,
+        "total_pnl": 16278.278082085304
+      },
+      "stock_dip_buy": {
+        "n": 5913,
+        "win_rate": 0.6585489599188229,
+        "mean_pnl_bps": 22.867170231840007,
+        "t": 3.102703039777179,
+        "mean_excess_bps": -0.7525820598188927,
+        "excess_t": -0.13936570649156393,
+        "weeks": 544,
+        "median_pnl_bps": 74.01161705173686,
+        "best_pnl_bps": 2424.6466744482077,
+        "worst_pnl_bps": -2972.474072082926,
+        "mean_holding_days": 3.9612717740571624,
+        "total_pnl": 16345.834869101967
+      }
+    },
+    "by_side": {
+      "long": {
+        "n": 7828,
+        "win_rate": 0.6486969851814001,
+        "mean_pnl_bps": 22.224755303648127,
+        "t": 3.4849410570247903,
+        "mean_excess_bps": -1.085875875746185,
+        "excess_t": -0.24381236398462447,
+        "weeks": 558,
+        "median_pnl_bps": 59.37217071858569,
+        "best_pnl_bps": 2424.6466744482077,
+        "worst_pnl_bps": -2972.474072082926,
+        "mean_holding_days": 3.565022994379152,
+        "total_pnl": 64058.047459139445
+      },
+      "short": {
+        "n": 95,
+        "win_rate": 0.6421052631578947,
+        "mean_pnl_bps": 45.95272288610027,
+        "t": 1.0184776672449605,
+        "mean_excess_bps": 11.314363994824024,
+        "excess_t": 1.1121758512256814,
+        "weeks": 50,
+        "median_pnl_bps": 65.10293815554013,
+        "best_pnl_bps": 865.2792141401889,
+        "worst_pnl_bps": -994.8826861967231,
+        "mean_holding_days": 4.273684210526316,
+        "total_pnl": 1163.450343753063
+      }
+    },
+    "by_group": {
+      "index_etf": {
+        "n": 1392,
+        "win_rate": 0.5876436781609196,
+        "mean_pnl_bps": 19.97070384040803,
+        "t": 3.038085349345832,
+        "mean_excess_bps": 0.31503448973710574,
+        "excess_t": 0.1781616737473679,
+        "weeks": 478,
+        "median_pnl_bps": 19.95688896672454,
+        "best_pnl_bps": 1195.8278052966255,
+        "worst_pnl_bps": -1034.9858202676833,
+        "mean_holding_days": 1.8354885057471264,
+        "total_pnl": 28519.195583161163
+      },
+      "sector_etf": {
+        "n": 618,
+        "win_rate": 0.6909385113268608,
+        "mean_pnl_bps": 24.802744117183114,
+        "t": 2.4612164791705227,
+        "mean_excess_bps": -5.524081012682508,
+        "excess_t": -0.6986351080698029,
+        "weeks": 326,
+        "median_pnl_bps": 58.22170744290811,
+        "best_pnl_bps": 504.05543740963844,
+        "worst_pnl_bps": -1140.9841372919184,
+        "mean_holding_days": 3.77831715210356,
+        "total_pnl": 20356.467350629384
+      },
+      "stock": {
+        "n": 5913,
+        "win_rate": 0.6585489599188229,
+        "mean_pnl_bps": 22.867170231840007,
+        "t": 3.102703039777179,
+        "mean_excess_bps": -0.7525820598188927,
+        "excess_t": -0.13936570649156393,
+        "weeks": 544,
+        "median_pnl_bps": 74.01161705173686,
+        "best_pnl_bps": 2424.6466744482077,
+        "worst_pnl_bps": -2972.474072082926,
+        "mean_holding_days": 3.9612717740571624,
+        "total_pnl": 16345.834869101967
+      }
+    },
+    "exit_reasons": {
+      "close_above_exit_sma": 6560,
+      "time_exit": 1055,
+      "max_hold": 219,
+      "close_below_exit_sma": 89
+    },
+    "by_year": [
+      {
+        "year": 2016,
+        "equity_return": 0.052319188257632154,
+        "n": 721,
+        "win_rate": 0.6504854368932039,
+        "mean_pnl_bps": 22.340761211619334,
+        "mean_excess_bps": 5.133395403175741
+      },
+      {
+        "year": 2017,
+        "equity_return": 0.07368500233084463,
+        "n": 839,
+        "win_rate": 0.6841477949940405,
+        "mean_pnl_bps": 32.76146576643375,
+        "mean_excess_bps": 0.7672883867720622
+      },
+      {
+        "year": 2018,
+        "equity_return": -0.048930773719135234,
+        "n": 640,
+        "win_rate": 0.5875,
+        "mean_pnl_bps": -40.45569180840141,
+        "mean_excess_bps": -5.4278933875788296
+      },
+      {
+        "year": 2019,
+        "equity_return": 0.043482159224760286,
+        "n": 639,
+        "win_rate": 0.6807511737089202,
+        "mean_pnl_bps": 29.622846367607334,
+        "mean_excess_bps": -12.073483627418856
+      },
+      {
+        "year": 2020,
+        "equity_return": 0.10167101328341577,
+        "n": 607,
+        "win_rate": 0.6803953871499177,
+        "mean_pnl_bps": 39.624035096715005,
+        "mean_excess_bps": 22.836080931200108
+      },
+      {
+        "year": 2021,
+        "equity_return": 0.06324123055812536,
+        "n": 816,
+        "win_rate": 0.6531862745098039,
+        "mean_pnl_bps": 37.503890555318215,
+        "mean_excess_bps": -8.248263803656478
+      },
+      {
+        "year": 2022,
+        "equity_return": -0.009334392744142606,
+        "n": 566,
+        "win_rate": 0.5830388692579506,
+        "mean_pnl_bps": -25.279706537239402,
+        "mean_excess_bps": -0.12006691963147759
+      },
+      {
+        "year": 2023,
+        "equity_return": 0.04426773942554685,
+        "n": 689,
+        "win_rate": 0.6502177068214804,
+        "mean_pnl_bps": 12.77350498163544,
+        "mean_excess_bps": -21.751121040296773
+      },
+      {
+        "year": 2024,
+        "equity_return": 0.05044622683284028,
+        "n": 877,
+        "win_rate": 0.6624857468643102,
+        "mean_pnl_bps": 45.89335308943552,
+        "mean_excess_bps": 8.004414224324881
+      },
+      {
+        "year": 2025,
+        "equity_return": 0.08639859695737728,
+        "n": 711,
+        "win_rate": 0.6610407876230661,
+        "mean_pnl_bps": 39.32351024676088,
+        "mean_excess_bps": -2.992177668773652
+      },
+      {
+        "year": 2026,
+        "equity_return": 0.06409947073738165,
+        "n": 818,
+        "win_rate": 0.6234718826405868,
+        "mean_pnl_bps": 29.77249026161431,
+        "mean_excess_bps": 2.9946606938056703
+      }
+    ],
+    "open_lots_at_end": 4
+  }
+}

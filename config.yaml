@@ -22,11 +22,9 @@ universe:
 
 # Each sleeve is one rule applied to one or more instrument groups.
 # status: core | probationary | disabled. size_multiplier scales the group's position size.
-# Evidence lines quote the 2016 to 2026 daily back-test (net of cost, close fills, t-statistics
-# clustered by week). "Excess" is the return over holding SPY for the same days. No sleeve
-# shows a significant excess: the long sleeves earn well-timed market exposure, not alpha.
+# Results are not kept here: each sleeve's simulated performance is generated into
+# edges/<name>.json by `python -m book edges`, next to the parameters that produced it.
 sleeves:
-  # Index ETFs +36 bps a trade (n 364, t 2.9), sector ETFs +29 bps (n 790, t 2.7); excess about -2 bps.
   - name: etf_dip_buy
     kind: dip_buy
     side: long
@@ -35,8 +33,7 @@ sleeves:
     priority: 10
     params: {rsi_period: 2, rsi_below: 10, trend_sma: 200, exit_sma: 5, max_hold_days: 10}
 
-  # +13 bps a trade (n 2,023, t 2.4) with a fill at the close; only +3 bps at the next open.
-  # Rejected on sector ETFs and stocks (excess -4.5 bps, t -3).
+  # Needs a fill at the close; index ETFs only.
   - name: index_weak_close
     kind: weak_close
     side: long
@@ -45,7 +42,7 @@ sleeves:
     priority: 20
     params: {ibs_below: 0.2, max_hold_days: 1}
 
-  # The only short rule that did not lose: +35 bps a trade, but n 97 and t 0.8. Unproven.
+  # Short side on index ETFs, quarter size.
   - name: index_rally_fade
     kind: rally_fade
     side: short
@@ -55,8 +52,7 @@ sleeves:
     priority: 30
     params: {rsi_period: 2, rsi_above: 90, trend_sma: 200, exit_sma: 5, max_hold_days: 10}
 
-  # +23 bps a trade on a 2016-vintage stock list (n 6,840, t 2.8) but -7 bps against SPY.
-  # Market exposure without stock selection; quarter size (1% of equity per name).
+  # Quarter size (1% of equity per name).
   - name: stock_dip_buy
     kind: dip_buy
     side: long
@@ -66,8 +62,7 @@ sleeves:
     priority: 40
     params: {rsi_period: 2, rsi_below: 10, trend_sma: 200, exit_sma: 5, max_hold_days: 10}
 
-  # Single-stock shorts are built and switched off: every price rule tested lost money.
-  # Rally fade -25 bps a trade (n 3,883, t -2.0); weekly reversal short leg -33 bps (t -4.7).
+  # Single-stock short rules, switched off. `python -m book edges` still simulates them.
   - name: stock_rally_fade
     kind: rally_fade
     side: short
@@ -102,8 +97,7 @@ portfolio:
 risk:
   daily_loss_stop_pct: 0.02
   drawdown_pause_pct: 0.10
-  # Exit a stock lot once it is 15% against its entry (costs 0.6 bps a trade in testing and
-  # cuts the worst loss from -33% to -20%). Off for ETFs, where a 5% exit removed a third of the edge.
+  # Exit a stock lot once it is 15% against its entry. Off for ETFs.
   catastrophe_exit: {index_etf: null, sector_etf: null, stock_long: 0.15, stock_short: 0.15}
   require_easy_to_borrow: true
 

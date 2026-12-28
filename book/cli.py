@@ -30,6 +30,7 @@ from .alerts import NullNotifier, build_notifier
 from .alpaca import (BrokerError, BrokerRejected, CredentialsError, PaperLockError, connect,
                      load_credentials)
 from .backtest import run_backtest, summarise
+from . import edges as edge_results
 from .config import Config, ConfigError, load_config, runtime_dir
 from .interfaces import Broker, MarketData, Notifier
 from .models import NEW_YORK, UTC, BrokerOrder, OrderRequest, RiskMode, Side, to_jsonable
@@ -605,7 +606,8 @@ def _public_bars(args: argparse.Namespace, config: Config, env: Mapping[str, str
     symbols = sorted({*config.universe.groups(), config.evaluation.benchmark})
     cache = Path(args.cache_dir) if args.cache_dir else (
         runtime_dir(config, env, _config_path(args, env)) / "cache")
-    bars = load_daily(symbols, cache)
+    bars = (load_daily(symbols, cache, refresh=True) if getattr(args, "refresh", False)
+            else load_daily(symbols, cache))
     if config.evaluation.benchmark not in bars:
         raise Failure(f"no public data for the benchmark {config.evaluation.benchmark}")
     print(f"Public daily data for {len(bars)} of {len(symbols)} symbols (cache {cache}).",
@@ -642,6 +644,17 @@ def backtest(args: argparse.Namespace, config: Config, env: Mapping[str, str]) -
     summary = summarise(result, bars[config.evaluation.benchmark]["close"])
     print(json.dumps(_plain({**summary, "cost_multiplier": args.cost_multiplier,
                              "measured_costs": costs}), indent=2))
+    return 0
+
+
+def edges(args: argparse.Namespace, config: Config, env: Mapping[str, str]) -> int:
+    """Back-test every sleeve alone and both books; one results file per edge."""
+    bars = _public_bars(args, config, env)
+    records = edge_results.simulate(config, bars, start=args.start, end=args.end,
+                                    cost_multiplier=args.cost_multiplier)
+    paths = edge_results.write(records, args.out)
+    print(edge_results.summary_markdown(records))
+    print(f"Wrote {len(paths)} files to {Path(args.out).resolve()}.", file=sys.stderr)
     return 0
 
 
@@ -724,13 +737,20 @@ def build_parser() -> argparse.ArgumentParser:
     confirm(sub)
     add("alert-test", "Send a test alert on every configured channel.")
     for name, text in (("backtest", "Backtest the configured book on public daily data."),
+                       ("edges", "Backtest every sleeve alone; write one results file per edge."),
                        ("replay", "Run the live cycles over history in the simulator.")):
         sub = add(name, text)
         sub.add_argument("--start", type=_day, required=True)
         sub.add_argument("--end", type=_day, required=True)
         sub.add_argument("--cache-dir", help="public data cache (default: "
                          "<runtime>/cache); missing symbols are downloaded")
-        if name == "backtest":
+        if name == "edges":
+            sub.add_argument("--cost-multiplier", type=float, default=1.0)
+            sub.add_argument("--out", default="edges",
+                             help="folder for the results files (default: edges)")
+            sub.add_argument("--refresh", action="store_true",
+                             help="download every symbol again instead of using the cache")
+        elif name == "backtest":
             sub.add_argument("--cost-multiplier", type=float, default=1.0)
             sub.add_argument("--measured-costs", action="store_true",
                              help="use the one-way costs measured from the journal's fills "
@@ -767,10 +787,11 @@ def _run(args: argparse.Namespace, env: Mapping[str, str], build: Callable[..., 
         raise UsageError(f"refused: {args.command} places orders on the paper account; repeat it "
                          f"with --confirm {CONFIRM_WORD}")
     config = load_config(_config_path(args, env))
-    if args.command in ("backtest", "replay"):
+    if args.command in ("backtest", "edges", "replay"):
         if args.end < args.start:
             raise UsageError("--end is before --start")
-        return (backtest if args.command == "backtest" else replay)(args, config, env)
+        return {"backtest": backtest, "edges": edges, "replay": replay}[args.command](
+            args, config, env)
     path = _config_path(args, env)
     try:
         ctx = build(config, env, offline=_offline(args), config_path=path)

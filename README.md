@@ -2,7 +2,7 @@
 
 A daily-bar, long and short paper-trading book for US ETFs and large-cap stocks on an Alpaca **paper** account. It decides once per session, about 16 minutes before the close, sends one net order per symbol, and journals every decision, order, fill and skipped trade.
 
-The job of this build is a working, audited trading loop with measured costs. It is not proof of an edge: see [What the evidence says](#what-the-evidence-says).
+The job of this build is a working, audited trading loop with measured costs. Performance figures are not kept in this document: each edge has its own results file, see [Edge results](#edge-results).
 
 ## How a session runs
 
@@ -25,7 +25,8 @@ Rules are called sleeves. Each sleeve owns its lots, and the broker only ever se
 | `index_weak_close` | Long | Index ETFs | Close in the bottom fifth of the day's range; exit at the next close | Core |
 | `index_rally_fade` | Short | Index ETFs | RSI(2) above 90 while below the 200-day average; mirror exit | Probationary, quarter size |
 | `stock_dip_buy` | Long | 101 large-cap stocks | Same rule as the ETF dip buy | Probationary, quarter size (1% of equity a name) |
-| `stock_rally_fade`, `stock_xs_reversal` | Short, long/short | Stocks | Built and tested | Switched off: every single-stock short rule tested lost money |
+| `stock_rally_fade` | Short | Stocks | RSI(2) above 90 while below the 200-day average, after an event-gap filter; mirror exit | Switched off |
+| `stock_xs_reversal` | Long and short | Stocks | Weekly: buy the 10 weakest and short the 10 strongest five-day movers, sector neutral | Switched off |
 
 Portfolio limits (fractions of equity, all in `config.yaml`): 10% per ETF position, 4% per long stock and 3% per short stock before the sleeve multiplier, 30% across index ETFs, 15% per stock sector, 60% long, 30% short, 80% gross. Entries that do not fit are skipped with a recorded reason.
 
@@ -33,30 +34,27 @@ Short selling works for ETFs and stocks: whole shares only, shortable and easy-t
 
 Risk controls: a 2% daily loss blocks new entries for the session; a 10% drawdown from the equity peak blocks them until you resume; `pause` blocks entries, `kill` blocks every order. Exits keep working in every state except killed. A restart never changes the state.
 
-## What the evidence says
+## Edge results
 
-Back-test of the default book, 4 January 2016 to 8 December 2026, daily public data, fills at the close, 2 bps a side for ETFs and 3 bps for stocks:
+An edge is one sleeve: a rule, its parameters, the instruments it trades and its size. Results are generated, dated and stored per edge in [`edges/`](edges/), never written into this document or into `config.yaml`:
 
-| Measure | Value |
-|---|---|
-| Annual return | 4.8% |
-| Annual volatility | 5.9% |
-| Sharpe ratio | 0.82 |
-| Worst drawdown | -9.2% |
-| Worst year | 2018, -4.9% |
-| Beta to SPY | 0.22 |
-| Alpha a year | 1.6% (t 1.1) |
-| Trades a year | about 720 |
-| Average gross exposure | 24% |
+- `edges/<sleeve>.json`: the sleeve's parameters and size, the simulation settings (window, data, universe, costs, caps), the code version and configuration fingerprint, and the results (trades, win rate, mean return and excess over SPY with t-statistics, equity statistics, and breakdowns by year, side, instrument group and exit reason). Each sleeve runs alone, with every other sleeve switched off, switched-off sleeves included.
+- `edges/_book_as_configured.json` and `edges/_book_all_edges.json`: the enabled sleeves together, and every sleeve together.
+- [`edges/SUMMARY.md`](edges/SUMMARY.md): one table over all of them.
 
-Read it soberly:
+Refresh them after any change to a rule, a parameter, the universe or the costs, and whenever you want current figures:
 
-- No sleeve earns a significant return over holding SPY for the same days. The long sleeves are well-timed, low-exposure market beta.
-- The alpha is not distinguishable from zero.
-- The stock list is today's large caps, so the stock numbers carry survivorship bias. On a 2016-vintage list the stock dip buy made 23 bps a trade and lost 7 bps against SPY.
+```bash
+python -m book edges --start 2016-01-04 --end 2026-12-24 --refresh
+```
+
+`--refresh` downloads every symbol again; without it the cache is used. The command needs a checkout with the Python requirements installed (it writes into the repository, which the container image does not hold).
+
+How to read a results file:
+
+- The stock list is today's large caps, so stock figures carry survivorship bias.
 - The back-test decides and fills on the same closing price. Live, the decision comes 16 minutes earlier. The fidelity report measures that gap.
-
-A year of paper trading cannot prove or disprove an edge of this size. Use the first weeks to check fills, costs and operations.
+- A t-statistic below about 2 in absolute value means the figure is not distinguishable from zero.
 
 ## Three services, three trust zones
 
@@ -182,6 +180,7 @@ Without Docker: `pip install -r requirements.lock.txt`, export `ALPACA_SECRETS_F
 | `adopt --symbol S [--confirm PAPER]` | Show a symbol that does not reconcile; with `--confirm`, close its journal lots without trading |
 | `alert-test` | Test every alert channel |
 | `backtest --start D --end D [--cost-multiplier X] [--measured-costs] [--cache-dir DIR]` | Back-test the configured book on public daily data (cache: `<runtime>/cache`); `--measured-costs` uses the one-way costs measured from the journal's fills (`report costs`) in place of the assumptions |
+| `edges --start D --end D [--cost-multiplier X] [--cache-dir DIR] [--out DIR] [--refresh]` | Back-test every sleeve alone, plus the book as configured and with every sleeve on; write one results file per edge and `SUMMARY.md` into `edges/` |
 | `replay --start D --end D [--cache-dir DIR] [--store-dir DIR]` | Run the live cycles over history in the simulator (journal: `<runtime>/replay/<start>_<end>`) |
 | `report fidelity\|performance\|evaluate\|costs [--out F]` | Reports from the journal; all four work without broker keys (fidelity then uses the sessions the journal knows) |
 
@@ -197,7 +196,7 @@ Analyst: `python -m book.analyst serve | run --date D [--job J] [--force] | veri
 
 ## Configuration
 
-`config.yaml` holds everything that is not a secret: the universe (`universe/stocks.csv` for the stock list), the sleeves with the evidence behind each, position sizes and caps, risk limits, execution timing, data feeds, cost assumptions, the evaluation rule and the analyst settings. Unknown keys, wrong types and out-of-range values stop the program at start, including a bad parameter in a disabled sleeve.
+`config.yaml` holds everything that is not a secret: the universe (`universe/stocks.csv` for the stock list), the sleeves with their parameters, position sizes and caps, risk limits, execution timing, data feeds, cost assumptions, the evaluation rule and the analyst settings. Unknown keys, wrong types and out-of-range values stop the program at start, including a bad parameter in a disabled sleeve.
 
 Free-plan data works: completed bars come from the consolidated feed with its 15-minute delay, and the last minutes and quotes come from IEX.
 
@@ -209,6 +208,7 @@ book/              the package
   indicators.py, universe.py, sleeves/  signals and rules
   portfolio.py                          sizing, caps, netting, fill attribution
   backtest.py, stats.py, public_data.py research
+  edges.py                              per-edge simulation and results files
   alpaca.py, sim.py                     broker adapter and simulator
   store.py                              SQLite journal
   execution.py, risk.py, runner.py      orders, risk state, the daily cycles
@@ -216,6 +216,7 @@ book/              the package
   alerts.py, watchdog.py, cli.py        alerting and the command line
   analyst/                              the model-backed analyst service
 config.yaml, universe/stocks.csv
+edges/                                  generated results, one file per edge (python -m book edges)
 compose.yaml, Dockerfile, deploy/       deployment and secret templates
 requirements.txt                        direct dependencies, from which the lock is resolved
 requirements.lock.txt                   the full pinned set that the image, CI and pip install
