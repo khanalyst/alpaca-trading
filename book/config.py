@@ -38,6 +38,10 @@ class UniverseFilters:
 class UniverseConfig:
     index_etfs: tuple[str, ...] = ("SPY", "QQQ", "IWM", "DIA")
     sector_etfs: Mapping[str, str] = field(default_factory=dict)   # symbol -> sector
+    # Other ETFs (bonds, gold, commodities, international), symbol -> label.  They are
+    # sized, capped and costed as sector ETFs, and only a sleeve with
+    # ``include_extra_etfs`` trades them.
+    extra_etfs: Mapping[str, str] = field(default_factory=dict)
     stocks_file: str | None = "universe/stocks.csv"                # columns: symbol,sector
     stocks: Mapping[str, str] = field(default_factory=dict)        # filled from stocks_file
     filters: UniverseFilters = field(default_factory=UniverseFilters)
@@ -49,6 +53,8 @@ class UniverseConfig:
             out[symbol] = (Group.INDEX_ETF, "")
         for symbol, sector in self.sector_etfs.items():
             out[symbol] = (Group.SECTOR_ETF, sector)
+        for symbol, label in self.extra_etfs.items():
+            out[symbol] = (Group.SECTOR_ETF, label)
         for symbol, sector in self.stocks.items():
             out[symbol] = (Group.STOCK, sector)
         return out
@@ -65,6 +71,7 @@ class SleeveConfig:
     priority: int = 100                         # lower number is funded first
     params: Mapping[str, float] = field(default_factory=dict)
     event_gap_filter: bool = False              # skip entries after a news-like shock
+    include_extra_etfs: bool = False            # also trade universe.extra_etfs
 
     @property
     def enabled(self) -> bool:
@@ -307,7 +314,8 @@ def _load_stocks_file(path: Path) -> dict[str, str]:
 
 def _universe(raw: Any, base: Path) -> UniverseConfig:
     data = dict(_require_mapping(raw, "universe"))
-    unknown = sorted(set(data) - {"index_etfs", "sector_etfs", "stocks_file", "stocks", "filters"})
+    unknown = sorted(set(data) - {"index_etfs", "sector_etfs", "extra_etfs", "stocks_file",
+                                  "stocks", "filters"})
     if unknown:
         raise ConfigError(f"universe: unknown key(s) {', '.join(unknown)}")
     defaults = UniverseConfig()
@@ -316,6 +324,9 @@ def _universe(raw: Any, base: Path) -> UniverseConfig:
     sector_etfs = {_symbol(key, "universe.sector_etfs"): str(value)
                    for key, value in _require_mapping(data.get("sector_etfs"),
                                                       "universe.sector_etfs").items()}
+    extra_etfs = {_symbol(key, "universe.extra_etfs"): str(value)
+                  for key, value in _require_mapping(data.get("extra_etfs"),
+                                                     "universe.extra_etfs").items()}
     stocks = {_symbol(key, "universe.stocks"): str(value)
               for key, value in _require_mapping(data.get("stocks"), "universe.stocks").items()}
     stocks_file = data.get("stocks_file", defaults.stocks_file if not stocks else None)
@@ -323,12 +334,12 @@ def _universe(raw: Any, base: Path) -> UniverseConfig:
         path = Path(stocks_file)
         stocks = {**_load_stocks_file(path if path.is_absolute() else base / path), **stocks}
     seen: set[str] = set()
-    for symbol in (*index_etfs, *sector_etfs, *stocks):
+    for symbol in (*index_etfs, *sector_etfs, *extra_etfs, *stocks):
         if symbol in seen:
             raise ConfigError(f"universe: {symbol} appears in more than one group")
         seen.add(symbol)
     return UniverseConfig(index_etfs=index_etfs, sector_etfs=sector_etfs,
-                          stocks_file=stocks_file, stocks=stocks,
+                          extra_etfs=extra_etfs, stocks_file=stocks_file, stocks=stocks,
                           filters=_build(UniverseFilters, data.get("filters"), "universe.filters"))
 
 
@@ -361,6 +372,11 @@ def _sleeve(raw: Any, index: int) -> SleeveConfig:
     gap_filter = data.get("event_gap_filter", False)
     if not isinstance(gap_filter, bool):
         raise ConfigError(f"{where}: event_gap_filter must be true or false")
+    extras = data.get("include_extra_etfs", False)
+    if not isinstance(extras, bool):
+        raise ConfigError(f"{where}: include_extra_etfs must be true or false")
+    if extras and Group.SECTOR_ETF not in groups:
+        raise ConfigError(f"{where}: include_extra_etfs needs the sector_etf group")
     params: dict[str, float] = {}
     for key, value in _require_mapping(data.get("params"), f"{where}.params").items():
         if isinstance(value, bool) or not isinstance(value, (int, float)):
@@ -372,7 +388,8 @@ def _sleeve(raw: Any, index: int) -> SleeveConfig:
         raise ConfigError(f"{where}: name must use letters, digits and underscores only")
     return SleeveConfig(name=name, kind=data["kind"], side=side, groups=groups,
                         status=status, size_multiplier=float(multiplier),
-                        priority=priority, params=params, event_gap_filter=gap_filter)
+                        priority=priority, params=params, event_gap_filter=gap_filter,
+                        include_extra_etfs=extras)
 
 
 def _fraction(value: float | None, where: str, *, upper: float = 1.0,

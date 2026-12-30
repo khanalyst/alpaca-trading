@@ -14,6 +14,17 @@ universe:
     XLY: Consumer Discretionary
     XLU: Utilities
     XLB: Materials
+  # Other asset classes. Sized, capped and costed as sector ETFs; only a sleeve with
+  # include_extra_etfs trades them.
+  extra_etfs:
+    TLT: Treasuries long
+    IEF: Treasuries medium
+    LQD: Corporate bonds
+    GLD: Gold
+    DBC: Commodities
+    EFA: Developed ex US
+    EEM: Emerging markets
+    VNQ: Real estate
   stocks_file: universe/stocks.csv
   filters:
     min_price: 10.0
@@ -61,6 +72,19 @@ sleeves:
     size_multiplier: 0.25
     priority: 40
     params: {rsi_period: 2, rsi_below: 10, trend_sma: 200, exit_sma: 5, max_hold_days: 10}
+
+  # Trend following across equity, bond, gold and commodity ETFs: research grid
+  # multi_asset_trend_follow (candidate, not confirmed). Tested at 2% of equity a position;
+  # it runs at 1% so that it does not crowd the sleeves above out of the long cap.
+  - name: multi_asset_trend_follow
+    kind: trend_follow
+    side: long
+    groups: [index_etf, sector_etf]
+    include_extra_etfs: true
+    status: probationary
+    size_multiplier: 0.1
+    priority: 45
+    params: {lookback_days: 63, trend_sma: 200}
 
   # Single-stock short rules, switched off. `python -m book edges` still simulates them.
   - name: stock_rally_fade

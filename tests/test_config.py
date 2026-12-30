@@ -13,6 +13,7 @@ from book.config import (Config, ConfigError, LLMConfig, SLEEVE_KINDS, from_mapp
                          load_config, runtime_dir)
 from book.models import Group, Side, SleeveStatus
 from book.sleeves import build_sleeves
+from book.universe import build_instruments
 
 REPO = Path(__file__).resolve().parents[1]
 
@@ -44,9 +45,10 @@ def test_repository_config_loads_and_builds_its_sleeves():
     assert groups["SPY"] == (Group.INDEX_ETF, "")
     assert groups["XLE"] == (Group.SECTOR_ETF, "Energy")
     assert groups["JPM"] == (Group.STOCK, "Financials")
+    assert groups["TLT"] == (Group.SECTOR_ETF, "Treasuries long")
     assert [item.name for item in config.sleeves] == [
         "etf_dip_buy", "index_weak_close", "index_rally_fade", "stock_dip_buy",
-        "stock_rally_fade", "stock_xs_reversal"]
+        "multi_asset_trend_follow", "stock_rally_fade", "stock_xs_reversal"]
     fade = config.sleeves[2]
     assert (fade.side, fade.status, fade.size_multiplier, fade.priority) == (
         Side.SHORT, SleeveStatus.PROBATIONARY, 0.25, 30)
@@ -54,8 +56,20 @@ def test_repository_config_loads_and_builds_its_sleeves():
     assert config.evaluation.benchmark in groups
     assert all(item.kind in SLEEVE_KINDS for item in config.sleeves)
     # Single-stock shorts ship switched off: no tested price rule made money.
-    assert [sleeve.name for sleeve in build_sleeves(config)] == [
-        "etf_dip_buy", "index_weak_close", "index_rally_fade", "stock_dip_buy"]
+    built = build_sleeves(config)
+    assert [sleeve.name for sleeve in built] == [
+        "etf_dip_buy", "index_weak_close", "index_rally_fade", "stock_dip_buy",
+        "multi_asset_trend_follow"]
+    # Only the trend sleeve trades the extra ETFs (bonds, gold, commodities, international).
+    instruments = build_instruments(config.universe)
+    extras = set(config.universe.extra_etfs)
+    assert len(extras) == 8
+    traded = {sleeve.name: set(sleeve.symbols(instruments)) for sleeve in built}
+    assert extras <= traded["multi_asset_trend_follow"] and len(
+        traded["multi_asset_trend_follow"]) == 21
+    assert all(not extras & symbols for name, symbols in traded.items()
+               if name != "multi_asset_trend_follow")
+    assert len(traded["etf_dip_buy"]) == 13
     assert {item.name for item in config.sleeves if not item.enabled} == {
         "stock_rally_fade", "stock_xs_reversal"}
     assert config.llm.enabled is False
@@ -365,3 +379,32 @@ def test_the_runtime_directory_is_relative_to_the_config_file(tmp_path, monkeypa
     monkeypatch.chdir(tmp_path)
     assert runtime_dir(config, {}, path) == tmp_path / "deploy" / "state"
     assert runtime_dir(config, {"BOOK_RUNTIME_DIR": "/srv/book"}, path) == Path("/srv/book")
+
+
+def test_extra_etfs_join_the_sector_group_and_need_an_opt_in_sleeve():
+    raw = {"universe": {"index_etfs": ["SPY"], "sector_etfs": {"XLF": "Financials"},
+                        "extra_etfs": {"TLT": "Treasuries"}, "stocks_file": None},
+           "sleeves": [
+               {"name": "dip", "kind": "dip_buy", "side": "long",
+                "groups": ["index_etf", "sector_etf"],
+                "params": {"rsi_period": 2, "rsi_below": 10, "trend_sma": 200, "exit_sma": 5,
+                           "max_hold_days": 10}},
+               {"name": "trend", "kind": "trend_follow", "side": "long",
+                "groups": ["sector_etf"], "include_extra_etfs": True,
+                "params": {"lookback_days": 63, "trend_sma": 200}}]}
+    config = from_mapping(raw)
+    assert config.universe.groups()["TLT"] == (Group.SECTOR_ETF, "Treasuries")
+    instruments = build_instruments(config.universe)
+    dip, trend = build_sleeves(config)
+    assert dip.symbols(instruments) == ["SPY", "XLF"]
+    assert trend.symbols(instruments) == ["TLT", "XLF"]
+
+    clash = {**raw, "universe": {**raw["universe"], "extra_etfs": {"XLF": "Again"}}}
+    with pytest.raises(ConfigError, match="more than one group"):
+        from_mapping(clash)
+    wrong_group = {**raw, "sleeves": [{**raw["sleeves"][1], "groups": ["index_etf"]}]}
+    with pytest.raises(ConfigError, match="needs the sector_etf group"):
+        from_mapping(wrong_group)
+    not_bool = {**raw, "sleeves": [{**raw["sleeves"][1], "include_extra_etfs": "yes"}]}
+    with pytest.raises(ConfigError, match="must be true or false"):
+        from_mapping(not_bool)

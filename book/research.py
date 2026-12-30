@@ -303,9 +303,14 @@ def research_universe(config: Config, grid: Grid, base: Path) -> UniverseConfig:
             stocks = _load_stocks_file(path if path.is_absolute() else base / path)
         except ConfigError as exc:
             raise ResearchError(str(exc)) from exc
+    clash = sorted(set(grid.extra_etfs) & (set(config.universe.index_etfs)
+                                           | set(config.universe.sector_etfs) | set(stocks)))
+    if clash:
+        raise ResearchError(f"extra_etfs already in the universe: {', '.join(clash)}")
     return UniverseConfig(index_etfs=config.universe.index_etfs,
-                          sector_etfs={**config.universe.sector_etfs, **grid.extra_etfs},
-                          stocks_file=None, stocks=stocks, filters=config.universe.filters)
+                          sector_etfs=config.universe.sector_etfs,
+                          extra_etfs=dict(grid.extra_etfs), stocks_file=None, stocks=stocks,
+                          filters=config.universe.filters)
 
 
 def traded_symbols(config: Config, grid: Grid, base: Path) -> list[str]:
@@ -325,7 +330,8 @@ def variant_config(config: Config, grid: Grid, params: Mapping[str, float],
     sleeve = SleeveConfig(name=grid.id, kind=grid.kind, side=grid.side, groups=grid.groups,
                           status=SleeveStatus.PROBATIONARY,
                           size_multiplier=grid.size_multiplier, priority=10,
-                          params=dict(params), event_gap_filter=grid.event_gap_filter)
+                          params=dict(params), event_gap_filter=grid.event_gap_filter,
+                          include_extra_etfs=bool(grid.extra_etfs))
     universe = research_universe(config, grid, base)
     kept = {symbol: info for symbol, info in universe.groups().items()
             if info[0] in grid.groups}
@@ -335,7 +341,8 @@ def variant_config(config: Config, grid: Grid, params: Mapping[str, float],
         # a sleeve only trades its own groups.
         index_etfs=tuple(s for s in universe.index_etfs
                          if s in kept or s == config.evaluation.benchmark),
-        sector_etfs={s: label for s, label in universe.sector_etfs.items() if s in kept})
+        sector_etfs={s: label for s, label in universe.sector_etfs.items() if s in kept},
+        extra_etfs={s: label for s, label in universe.extra_etfs.items() if s in kept})
     try:
         return validate(replace(config, universe=universe, sleeves=(sleeve,)))
     except ConfigError as exc:

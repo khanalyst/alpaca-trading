@@ -25,6 +25,7 @@ Rules are called sleeves. Each sleeve owns its lots, and the broker only ever se
 | `index_weak_close` | Long | Index ETFs | Close in the bottom fifth of the day's range; exit at the next close | Core |
 | `index_rally_fade` | Short | Index ETFs | RSI(2) above 90 while below the 200-day average; mirror exit | Probationary, quarter size |
 | `stock_dip_buy` | Long | 101 large-cap stocks | Same rule as the ETF dip buy | Probationary, quarter size (1% of equity a name) |
+| `multi_asset_trend_follow` | Long | Index and sector ETFs plus eight bond, gold, commodity, international and real-estate ETFs | Hold while the 63-session return is positive and the close is above the 200-day average; exit on a close below that average | Probationary, 1% of equity a position |
 | `stock_rally_fade` | Short | Stocks | RSI(2) above 90 while below the 200-day average, after an event-gap filter; mirror exit | Switched off |
 | `stock_xs_reversal` | Long and short | Stocks | Weekly: buy the 10 weakest and short the 10 strongest five-day movers, sector neutral | Switched off |
 
@@ -87,7 +88,7 @@ python -m book research sweep research/grids/my_new_grid.yaml
 
 `templates` lists the rules a grid may use and the range of every parameter. `check` validates grid files. `look` runs the in-sample window only and records nothing, so you can shape an idea without spending its holdout. `sweep` runs the test and writes `research/results/<id>.json` (the specification, every variant in both windows, the choice and the test) and [`research/SUMMARY.md`](research/SUMMARY.md).
 
-Rule templates: `dip_buy`, `rally_fade`, `weak_close`, `down_streak`, `trend_follow`, `breakout`, `breakdown`, `turn_of_month`, `xs_reversal` and `xs_momentum`. Each is an ordinary sleeve kind, so a variant that passes can go into `config.yaml` exactly as tested. ETF grids choose on 2003 to 2015 and test from 2016. Stock grids use `universe/stocks_2016.csv` (the large caps of January 2016, so that today's winners are not picked in hindsight), choose on 2016 to 2020 and test from 2021. A grid may add other ETFs (bonds, gold, commodities, international) to the sector-ETF group.
+Rule templates: `dip_buy`, `rally_fade`, `weak_close`, `down_streak`, `trend_follow`, `breakout`, `breakdown`, `turn_of_month`, `xs_reversal` and `xs_momentum`. Each is an ordinary sleeve kind, so a variant that passes can go into `config.yaml` exactly as tested. ETF grids choose on 2003 to 2015 and test from 2016. Stock grids use `universe/stocks_2016.csv` (the large caps of January 2016, so that today's winners are not picked in hindsight), choose on 2016 to 2020 and test from 2021. A grid may add other ETFs (bonds, gold, commodities, international); they are sized and capped as sector ETFs, exactly like `universe.extra_etfs` in `config.yaml`.
 
 The model can propose grids:
 
@@ -244,7 +245,7 @@ Analyst: `python -m book.analyst serve | run --date D [--job J] [--force] | veri
 
 ## Configuration
 
-`config.yaml` holds everything that is not a secret: the universe (`universe/stocks.csv` for the stock list), the sleeves with their parameters, position sizes and caps, risk limits, execution timing, data feeds, cost assumptions, the evaluation rule and the analyst settings. Unknown keys, wrong types and out-of-range values stop the program at start, including a bad parameter in a disabled sleeve.
+`config.yaml` holds everything that is not a secret: the universe (`universe/stocks.csv` for the stock list; `extra_etfs` are traded only by a sleeve that sets `include_extra_etfs`), the sleeves with their parameters, position sizes and caps, risk limits, execution timing, data feeds, cost assumptions, the evaluation rule and the analyst settings. Unknown keys, wrong types and out-of-range values stop the program at start, including a bad parameter in a disabled sleeve.
 
 Free-plan data works: completed bars come from the consolidated feed with its 15-minute delay, and the last minutes and quotes come from IEX.
 

@@ -122,6 +122,9 @@ class BaseSleeve:
     SIDES: Mapping[str, Side] = {}                       # kind -> required config side
     REQUIRED: Mapping[str, tuple[str, ...]] = {}         # kind -> required params
     OPTIONAL: Mapping[str, tuple[str, ...]] = {}         # kind -> optional params
+    # Universe symbols this sleeve leaves alone (``build_sleeves`` sets it to the
+    # extra ETFs for every sleeve without ``include_extra_etfs``).
+    excluded: frozenset[str] = frozenset()
 
     def __init__(self, config: SleeveConfig, filters: UniverseFilters, *,
                  require_easy_to_borrow: bool) -> None:
@@ -175,7 +178,7 @@ class BaseSleeve:
     def symbols(self, instruments: Mapping[str, Instrument]) -> list[str]:
         """The universe symbols this sleeve trades, in alphabetical order."""
         return sorted(symbol for symbol, item in instruments.items()
-                      if item.group in self.config.groups)
+                      if item.group in self.config.groups and symbol not in self.excluded)
 
     def _own_lots(self, ctx: SleeveContext) -> dict[str, list[Lot]]:
         """This sleeve's open lots by symbol, in a stable order."""

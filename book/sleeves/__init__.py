@@ -36,6 +36,13 @@ def build_sleeves(config: Config) -> list[BaseSleeve]:
     unknown or out of range, so a bad configuration stops the run before any
     decision is made.
     """
-    return [SLEEVE_CLASSES[item.kind](item, config.universe.filters,
-                                      require_easy_to_borrow=config.risk.require_easy_to_borrow)
-            for item in config.enabled_sleeves()]
+    extras = frozenset(config.universe.extra_etfs)
+    sleeves = []
+    for item in config.enabled_sleeves():
+        sleeve = SLEEVE_CLASSES[item.kind](
+            item, config.universe.filters,
+            require_easy_to_borrow=config.risk.require_easy_to_borrow)
+        if not item.include_extra_etfs:
+            sleeve.excluded = extras
+        sleeves.append(sleeve)
+    return sleeves

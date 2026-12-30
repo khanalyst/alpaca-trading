@@ -127,7 +127,8 @@ def test_replay_matches_the_backtest_on_real_data_with_the_repository_config(tmp
     if not (cache / f"{benchmark}.json").is_file():
         pytest.skip(f"{CACHE_VARIABLE}={cache} has no {benchmark}.json for the benchmark")
     stock_limit = int(os.environ.get("BOOK_E2E_STOCKS", "6"))
-    bars = cached_bars(cache, [*universe.index_etfs, *universe.sector_etfs])
+    bars = cached_bars(cache, [*universe.index_etfs, *universe.sector_etfs,
+                               *universe.extra_etfs])
     stocks = cached_bars(cache, sorted(universe.stocks))
     bars.update({symbol: stocks[symbol] for symbol in sorted(stocks)[:stock_limit]})
     if benchmark not in bars or len(bars[benchmark]) < TWO_YEARS + 300:
@@ -136,11 +137,18 @@ def test_replay_matches_the_backtest_on_real_data_with_the_repository_config(tmp
     config = without_risk_stops(replace(config, universe=replace(
         universe, index_etfs=tuple(name for name in universe.index_etfs if name in bars),
         sector_etfs={name: sector for name, sector in universe.sector_etfs.items() if name in bars},
+        extra_etfs={name: label for name, label in universe.extra_etfs.items() if name in bars},
         stocks={name: sector for name, sector in universe.stocks.items() if name in bars},
         stocks_file=None), paths=replace(config.paths, runtime_dir=str(tmp_path / "runtime"))))
     assert len(config.universe.groups()) == len(bars) >= 10
     replayed = assert_replay_matches_backtest(config, bars, tmp_path / "journal")
-    assert len({row["sleeve"] for row in replayed["trades"]}) >= 3
+    sleeves = {row["sleeve"] for row in replayed["trades"]}
+    assert len(sleeves) >= 3
+    if config.universe.extra_etfs:      # the trend sleeve went through the live cycles too
+        assert "multi_asset_trend_follow" in sleeves
+        extra = {row["symbol"] for row in replayed["trades"]} & set(config.universe.extra_etfs)
+        assert extra and all(row["sleeve"] == "multi_asset_trend_follow"
+                             for row in replayed["trades"] if row["symbol"] in extra)
     assert not (REPOSITORY / "runtime").exists()
 
 
