@@ -1,8 +1,8 @@
 {
   "edge": "index_rally_fade",
-  "generated_at": "2026-12-28T18:30:40Z",
-  "code_version": "b8f9940",
-  "config_fingerprint": "664ac145967de523",
+  "generated_at": "2026-12-30T13:34:22Z",
+  "code_version": "585d6f6",
+  "config_fingerprint": "6c6878165d694625",
   "configuration": {
     "kind": "rally_fade",
     "side": "short",
@@ -40,11 +40,11 @@
     "initial_equity": 100000.0,
     "benchmark": "SPY",
     "universe": {
-      "symbols_configured": 114,
-      "symbols_with_data": 114,
+      "symbols_configured": 122,
+      "symbols_with_data": 122,
       "by_group": {
         "index_etf": 4,
-        "sector_etf": 9,
+        "sector_etf": 17,
         "stock": 101
       },
       "filters": {
