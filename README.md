@@ -29,7 +29,7 @@ Rules are called sleeves. Each sleeve owns its lots, and the broker only ever se
 | `stock_rally_fade` | Short | Stocks | RSI(2) above 90 while below the 200-day average, after an event-gap filter; mirror exit | Switched off |
 | `stock_xs_reversal` | Long and short | Stocks | Weekly: buy the 10 weakest and short the 10 strongest five-day movers, sector neutral | Switched off |
 
-Portfolio limits (fractions of equity, all in `config.yaml`): 10% per ETF position, 4% per long stock and 3% per short stock before the sleeve multiplier, 30% across index ETFs, 15% per stock sector, 60% long, 30% short, 80% gross. Entries that do not fit are skipped with a recorded reason.
+Portfolio limits (fractions of equity, all in `config.yaml`): 10% per ETF position, 4% per long stock and 3% per short stock before the sleeve multiplier, 30% across index ETFs, 40% across sector and other ETFs, 15% per stock sector, 10% per symbol, 60% long, 30% short, 80% gross, 40 positions, and no order under 200 dollars. Entries that do not fit are skipped with a recorded reason.
 
 Short selling works for ETFs and stocks: whole shares only, shortable and easy-to-borrow names only, separate short caps, and no order ever takes a position through zero.
 
@@ -59,7 +59,7 @@ How to read a results file:
 
 ## Research loop
 
-The book holds four rule types from one family (short-term mean reversion). The research loop is how a new rule, or a variant of an old one, earns a place without being picked because it looked best after the fact. Results live in [`research/`](research/), never in this document.
+The book started with four rule types from one family (short-term mean reversion); trend following came in through this loop. The research loop is how a new rule, or a variant of an old one, earns a place without being picked because it looked best after the fact. Results live in [`research/`](research/), never in this document.
 
 A **grid** is one question written down before it is run: a rule template, its instruments, a handful of parameter variants and two date windows. Grid files are in `research/grids/`. A sweep does four things in a fixed order:
 
@@ -68,7 +68,7 @@ A **grid** is one question written down before it is run: a rule template, its i
 3. It tests that one variant on the **holdout** window, which played no part in the choice.
 4. It charges the test to a false-discovery budget of 5% (LORD++) and appends it to `research/ledger.jsonl`, whatever the outcome.
 
-So a grid costs one budgeted test however many variants it holds, and a grid that was tested once is refused a second time. Verdicts: **confirmed** beat its budget level; **candidate** did not, but alpha has a t-statistic of at least 1 in both windows and stays positive at three times the cost; **rejected** is the rest. A candidate is an argument for a quarter-size paper sleeve, where live results judge it. Nothing in the loop changes `config.yaml` or the running book: you decide.
+So a grid costs one budgeted test however many variants it holds, and a grid that was tested once is refused a second time. Verdicts: **confirmed** beat its budget level; **candidate** did not, but alpha has a t-statistic of at least 1 in both windows, and at three times the cost it still shows positive alpha and a positive mean trade; **rejected** is the rest. A candidate is an argument for a small probationary paper sleeve, where live results judge it. Nothing in the loop changes `config.yaml` or the running book: you decide.
 
 ```bash
 python -m book research templates
